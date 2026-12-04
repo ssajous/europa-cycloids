@@ -1,6 +1,7 @@
 # Rust port of the cycloid fitting core
 
-Date: 2026-12-03. Status: approved in conversation (approach, fork location, Python reference).
+Date: 2026-12-03. Status: approved in conversation (approach, fork location, Python reference); implemented. The
+layout and module list below were updated to match what was built.
 
 ## Intent
 
@@ -47,8 +48,9 @@ Rust for maximum performance while the analysis is still driven from the noteboo
 ### Layout
 
 - `rust/`: a Cargo crate plus a maturin `pyproject.toml`, exposing the Python extension module `cycloid_core`.
-  Dependencies: `pyo3`, `numpy`, `rayon`, `rand`/`rand_pcg`. The root `pyproject.toml` depends on it as a uv path
-  source so `uv sync` builds it in release mode.
+  Dependencies: `pyo3`, `numpy`, `rayon`, `flate2` (gzip) and `ryu` (number formatting); random numbers come from a
+  small generator in the crate. The root `pyproject.toml` depends on it as a uv path source so `uv sync` builds it in
+  release mode.
 - `src/rust_backend.py`: the only Python file that imports `cycloid_core`. It converts DataFrames and the `Interior`
   object to arrays and converts results back to DataFrames with the same columns and dtypes as the Python code.
 - `src/fitting.py`, `src/StressTools.py`: each ported public function keeps its Python body as `_py` reference and
@@ -69,8 +71,12 @@ Rust for maximum performance while the analysis is still driven from the noteboo
   indices so a trajectory can be compared step for step with the Python `Adam`.
 - `metrics`: arc distances, cumulative lengths, K stress, heading change rate and acceleration.
 - `bezier`: Schneider curve fitting and the resampling done by `fit_arc` / `create_cycloid_bezier`.
-- `lib`: PyO3 bindings. Long calls release the GIL. Rayon parallelises across points for large fields and across
-  candidates when rescoring; the 16-point objective itself stays single-threaded.
+- `fieldfile`: writes the stress-field CSV of `match_stresses(save_stress_field=True)` as gzip members compressed in
+  parallel.
+- `rng`: the seedable generator behind batch draws and `unstick` redraws.
+- `bindings`: PyO3 bindings, behind the `python` feature so the rest can be tested without Python. Long calls
+  release the GIL. Rayon parallelises across points for large fields and across candidates when rescoring; the
+  16-point objective itself stays single-threaded.
 
 ### Behaviours ported verbatim
 
@@ -88,8 +94,9 @@ Rust for maximum performance while the analysis is still driven from the noteboo
 ### Verification
 
 - Parity tests (pytest) on fixed inputs: stress field for a fixed set of points, per-point error array, loss and
-  gradient for 2 and 3 parameters, `match_stresses` frames, Bézier curves for all ten cycloids, `rank_fits`, and one
-  Adam trajectory with injected batch indices.
+  gradient for 2 and 3 parameters, `match_stresses` frames, Bézier curves for all ten cycloids, `rank_fits`, and
+  Adam trajectories with injected batch indices. The trajectories are compared step by step (the Python loop is
+  driven along the Rust trajectory), because two free-running fits amplify rounding differences.
 - Rust unit test: fast stress path against the scalar port.
 - Benchmarks before and after for one objective call, one full fit, and one whole notebook section.
 
@@ -98,6 +105,10 @@ Rust for maximum performance while the analysis is still driven from the noteboo
 Re-profile a full notebook section. `check_fit` writes a gzip CSV of points × 360 rows (3.2 M rows for the 9000-point
 curves) and `get_simon_stress_field` hashes its inputs into a joblib cache; these are expected to dominate once the
 math is fast. If they do, the Rust path skips the joblib cache and writes the stress-field CSV from Rust.
+
+Outcome: they did dominate (about 9.6 s of a 10 s `process_cycloid` run on alex), so both were done. Measured on an
+M2 Max: a 2000-iteration fit went from about 13.7 minutes to 0.33 s, the stress-field file of a 9000-point curve from
+about 45 s to 0.55 s, and the notebook's six fitting sections run in about 30 s in total.
 
 ### Packaging
 

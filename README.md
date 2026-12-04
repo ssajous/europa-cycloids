@@ -1,13 +1,76 @@
 # Europa Cycloid Modeling
 
+Fits tidal stress models to cycloidal fractures on Europa. The analysis is driven from Jupyter notebooks in `src/`;
+the numerical core (SIMON stress equations, heading matching, loss and gradient, the Adam loop, fit ranking, fit
+metrics and Bézier arc fitting) runs in a Rust extension, `cycloid_core`, built from `rust/`.
+
 ## Local Setup (uv)
 * Install [uv](https://docs.astral.sh/uv/getting-started/installation/)
-* Run `uv sync` from the repository root
+* Install a [Rust toolchain](https://rustup.rs/) (stable). `uv sync` compiles the extension with it.
+* Run `uv sync` from the repository root. The first run compiles the extension, which takes a minute or two.
 * Run `cd src && uv run jupyter lab`
+
+After editing anything under `rust/`, the next `uv sync` or `uv run ...` rebuilds the extension. Restart a running
+notebook kernel to pick up the new build.
+
+## Rust and Python backends
+
+The notebooks call the same functions as before (`fitting`, `StressTools`, `cycloidData`). Each ported function runs
+in Rust by default and keeps its original Python implementation as a reference under a `_py` name. To run the Python
+implementations instead:
+
+```bash
+EUROPA_BACKEND=python uv run jupyter lab
+```
+
+or, inside a notebook:
+
+```python
+import backend
+backend.set_backend('python')        # or 'rust'
+
+with backend.using('python'):        # for a single block
+    ...
+```
+
+The two backends give the same results on the same inputs; the tests compare them. Two things differ:
+
+* `Adam.minimize` takes a `seed` for repeatable fits. The backends draw different batches from the same seed.
+* On the Rust backend a fit prints its progress lines when it finishes rather than while it runs, and the whole fit
+  runs in Rust only with `fitting.test_stress_parameters` as the objective (a custom objective uses the Python loop).
+
+### Speed
+
+Measured on an Apple M2 Max with `uv run python benchmarks/bench_fitting.py`:
+
+| measurement                                             | python   | rust     |
+|---------------------------------------------------------|----------|----------|
+| objective call, 2 parameters                            | 400 ms   | 215 µs   |
+| full-curve loss, sidon (900 points)                     | 1.56 s   | 315 µs   |
+| 2000-iteration fit, alex, 2 parameters                  | 13.7 min | 325 ms   |
+| 2000-iteration fit, alex, 3 parameters                  | 18.8 min | 505 ms   |
+| rank 25 fits on the full curve, alex                    | 13.5 s   | 2 ms     |
+| match_stresses + stress field file, sidon (9000 points) | 44.8 s   | 549 ms   |
+| notebook `process_cycloid`, alex, 2000 iterations       | 14.0 min | 607 ms   |
+
+The Python fit times are scaled up from 25 iterations.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+```bash
+cd rust && cargo test --no-default-features
+```
+
+`pytest` compares the Rust backend against the Python reference (it takes a few minutes, almost all of it in the
+Python reference). `cargo test --no-default-features` runs the Rust unit tests without needing Python.
 
 ## Docker Launch Instructions
 * Install Docker
-* Run `docker-compose build`
+* Run `docker-compose build` (this also compiles the Rust extension inside the image)
 * Run `docker-compose up -d`
 * Launch web browser and navigate to `http://localhost:8899`
 
