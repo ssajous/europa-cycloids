@@ -2,6 +2,8 @@
 name = "cycloid_core"
 version = "0.1.0"
 edition = "2021"
+# The oldest toolchain that builds the crate: PyO3 0.30 and rust-numpy 0.30 need it.
+rust-version = "1.85"
 description = "Numerical core for fitting tidal stress models to Europa's cycloids"
 publish = false
 
