@@ -114,5 +114,5 @@ about 45 s to 0.55 s, and the notebook's six fitting sections run in about 30 s 
 
 ### Packaging
 
-- Dockerfile gains a Rust build stage; README and AGENTS.md are updated (build requirements, backend switch, tests).
+- Dockerfile gains the Rust toolchain; README and AGENTS.md are updated (build requirements, backend switch, tests).
 - `pytest` joins the `dev` dependency group.

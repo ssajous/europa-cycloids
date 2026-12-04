@@ -6,7 +6,7 @@ metrics and Bézier arc fitting) runs in a Rust extension, `cycloid_core`, built
 
 ## Local Setup (uv)
 * Install [uv](https://docs.astral.sh/uv/getting-started/installation/)
-* Install a [Rust toolchain](https://rustup.rs/) (stable). `uv sync` compiles the extension with it.
+* Install a [Rust toolchain](https://rustup.rs/) (stable, 1.85 or newer). `uv sync` compiles the extension with it.
 * Run `uv sync` from the repository root. The first run compiles the extension, which takes a minute or two.
 * Run `cd src && uv run jupyter lab`
 
@@ -39,6 +39,9 @@ The two backends give the same results on the same inputs; the tests compare the
 * On the Rust backend a fit prints its progress lines when it finishes rather than while it runs, and the whole fit
   runs in Rust only with `fitting.test_stress_parameters` as the objective (a custom objective uses the Python loop).
 
+A fit running in Rust stops on Ctrl-C or on Interrupt in Jupyter, like the Python loop. NaN or infinite parameters and
+coordinates raise a `ValueError` on both backends.
+
 ### Speed
 
 Measured on an Apple M2 Max with `uv run python benchmarks/bench_fitting.py`:
@@ -65,7 +68,7 @@ uv run pytest
 cd rust && cargo test --no-default-features
 ```
 
-`pytest` compares the Rust backend against the Python reference (it takes a few minutes, almost all of it in the
+`pytest` compares the Rust backend against the Python reference (it takes about seven minutes, almost all of it in the
 Python reference). `cargo test --no-default-features` runs the Rust unit tests without needing Python.
 
 ## Docker Launch Instructions
@@ -75,6 +78,10 @@ Python reference). `cargo test --no-default-features` runs the Rust unit tests w
 * Launch web browser and navigate to `http://localhost:8899`
 
 Notebook password is `rhinos`
+
+The image includes the Rust toolchain, so `uv sync`, `uv run` and `uv add` also work inside a container. Changes made
+there are lost with the container: to keep one, change `pyproject.toml` or `rust/` in the repository and rebuild the
+image.
 
 
 ## Shutdown Server
