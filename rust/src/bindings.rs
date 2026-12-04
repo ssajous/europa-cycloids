@@ -3,7 +3,8 @@
 //! Functions take and return NumPy arrays; `src/rust_backend.py` turns those into the DataFrames the notebooks use.
 //! Anything that can run for more than a few microseconds releases the GIL.
 
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::ndarray::Array2;
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -11,6 +12,7 @@ use pyo3::types::PyDict;
 use crate::bezier;
 use crate::matching::{self, Evaluator, FitError, ModelParams};
 use crate::metrics;
+use crate::optimizer::{self, Adam, Constraint, FitOptions, StopRules};
 use crate::stress::{self, FieldParams, StressError};
 
 fn stress_error(error: StressError) -> PyErr {
@@ -414,6 +416,134 @@ fn match_stresses<'py>(
     Ok((columns, matched.loss, field))
 }
 
+/// Rows of equal width as a 2-D array; an empty set of rows keeps the given width.
+fn rows_to_array<'py>(py: Python<'py>, rows: Vec<Vec<f64>>, width: usize) -> Bound<'py, PyArray2<f64>> {
+    let count = rows.len();
+    let values: Vec<f64> = rows.into_iter().flatten().collect();
+    Array2::from_shape_vec((count, width), values).expect("rows have the same width").into_pyarray(py)
+}
+
+/// Fits normalized parameters to a curve with the Adam loop of `fitting.Adam.minimize`, using the objective of
+/// `fitting.test_stress_parameters`.
+///
+/// Each constraint is `(min_value, max_value, wrap, unstick)`. `rescore_count` of `None` picks the best case by
+/// batch loss; a number re-scores that many lowest batch losses (plus the last iteration) on the whole curve.
+/// Batches are drawn from `seed` unless `batch_indices` gives the curve rows of each iteration.
+///
+/// Returns a dict with `losses`, `history` (loss then parameters per iteration), `best_loss`, `best_parameters`,
+/// `best_batch_loss` (None unless the best case was re-scored), `final_loss` and `final_parameters`.
+#[pyfunction]
+#[pyo3(signature = (interior, curve, starting_params, constraints, *, alpha, beta1, beta2, epsilon, decay,
+                    batch_size, threshold, max_iterations, patience, loss_window, min_improvement, gradient_step,
+                    rescore_count, seed, batch_indices=None))]
+#[allow(clippy::too_many_arguments)]
+fn adam_minimize<'py>(
+    py: Python<'py>,
+    interior: &PyInterior,
+    curve: &PyCurve,
+    starting_params: Vec<f64>,
+    constraints: Vec<(Option<f64>, Option<f64>, bool, bool)>,
+    alpha: f64,
+    beta1: f64,
+    beta2: f64,
+    epsilon: f64,
+    decay: f64,
+    batch_size: usize,
+    threshold: f64,
+    max_iterations: usize,
+    patience: Option<usize>,
+    loss_window: usize,
+    min_improvement: f64,
+    gradient_step: f64,
+    rescore_count: Option<usize>,
+    seed: u64,
+    batch_indices: Option<PyReadonlyArray2<'py, i64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let adam = Adam { alpha, beta1, beta2, epsilon, decay };
+    let constraints: Vec<Constraint> = constraints
+        .into_iter()
+        .map(|(min_value, max_value, wrap, unstick)| Constraint { min_value, max_value, wrap, unstick })
+        .collect();
+    let options = FitOptions {
+        batch_size,
+        gradient_step,
+        rescore_count,
+        rules: StopRules { threshold, max_iterations, patience, loss_window, min_improvement },
+    };
+
+    let batch_rows = match batch_indices {
+        Some(indices) => {
+            let mut batches = Vec::with_capacity(indices.as_array().nrows());
+            for row in indices.as_array().rows() {
+                let rows: Result<Vec<usize>, _> = row.iter().map(|&index| usize::try_from(index)).collect();
+                batches.push(rows.map_err(|_| PyValueError::new_err("batch_indices must not be negative"))?);
+            }
+            Some(batches)
+        }
+        None => None,
+    };
+
+    let (interior, curve) = (&interior.inner, &curve.inner);
+    let fit = py
+        .detach(|| {
+            optimizer::minimize(
+                interior,
+                curve,
+                &starting_params,
+                &constraints,
+                &adam,
+                &options,
+                seed,
+                batch_rows.as_deref(),
+            )
+        })
+        .map_err(fit_error)?;
+
+    let trajectory = &fit.trajectory;
+    let history: Vec<Vec<f64>> = (0..trajectory.iterations())
+        .map(|iteration| {
+            let mut row = Vec::with_capacity(trajectory.width + 1);
+            row.push(trajectory.losses[iteration]);
+            row.extend_from_slice(trajectory.params_at(iteration));
+            row
+        })
+        .collect();
+
+    let result = PyDict::new(py);
+    result.set_item("history", rows_to_array(py, history, starting_params.len() + 1))?;
+    result.set_item("losses", fit.trajectory.losses.into_pyarray(py))?;
+    result.set_item("best_loss", fit.best.loss)?;
+    result.set_item("best_parameters", fit.best.parameters.into_pyarray(py))?;
+    result.set_item("best_batch_loss", fit.best.batch_loss)?;
+    result.set_item("final_loss", fit.last.loss)?;
+    result.set_item("final_parameters", fit.last.parameters.into_pyarray(py))?;
+    Ok(result)
+}
+
+/// Re-ranks optimizer iterations (rows of loss then normalized parameters) by their loss on the whole curve.
+/// Mirrors `fitting.rank_fits_on_full_curve`.
+#[pyfunction]
+fn rank_fits<'py>(
+    py: Python<'py>,
+    interior: &PyInterior,
+    curve: &PyCurve,
+    history: PyReadonlyArray2<'py, f64>,
+    candidates: usize,
+    min_separation: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let width = history.as_array().ncols();
+    if width < 3 {
+        return Err(PyValueError::new_err("history needs a loss column followed by 2 or 3 parameter columns"));
+    }
+
+    let rows: Vec<Vec<f64>> = history.as_array().rows().into_iter().map(|row| row.to_vec()).collect();
+    let (interior, curve) = (&interior.inner, &curve.inner);
+    let ranked =
+        py.detach(|| optimizer::rank_fits(interior, curve, &rows, candidates, min_separation)).map_err(fit_error)?;
+
+    Ok(rows_to_array(py, ranked, width))
+}
+
 #[pymodule]
 fn cycloid_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyInterior>()?;
@@ -426,5 +556,7 @@ fn cycloid_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(loss_and_gradient, m)?)?;
     m.add_function(wrap_pyfunction!(full_curve_losses, m)?)?;
     m.add_function(wrap_pyfunction!(match_stresses, m)?)?;
+    m.add_function(wrap_pyfunction!(adam_minimize, m)?)?;
+    m.add_function(wrap_pyfunction!(rank_fits, m)?)?;
     Ok(())
 }

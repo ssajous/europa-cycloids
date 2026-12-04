@@ -133,3 +133,63 @@ def match_stresses(batch, params, interior, save_stress_field=False, path='./out
         field.to_csv(path, index=False, compression='gzip')
 
     return pd.DataFrame(columns), np.float64(loss)
+
+
+def _constraint(constraint) -> tuple:
+    return (_optional_float(constraint.get('minValue')), _optional_float(constraint.get('maxValue')),
+            bool(constraint.get('wrapValue')), bool(constraint.get('unstick')))
+
+
+def adam_minimize(adam, dataset, starting_params, interior, constraints, batch_size, threshold, max_iterations,
+                  patience, loss_window, min_improvement, rescore_count, gradient_step, seed=None,
+                  batch_indices=None):
+    """
+    Rust version of the `fitting.Adam.minimize` loop with `fitting.test_stress_parameters` as its objective.
+
+    `rescore_count` of None picks the best case by batch loss; a number picks it by re-scoring that many lowest batch
+    losses (plus the last iteration) on the whole dataset, as `full_loss_function=fitting.calc_full_curve_loss` does.
+    Returns the same tuple as `Adam.minimize`.
+    """
+    params = _params(starting_params)
+    limits = [_constraint(constraints[index]) for index in range(len(params))]
+
+    if seed is None:
+        seed = np.random.randint(0, np.iinfo(np.int64).max)
+    if batch_indices is not None:
+        batch_indices = np.ascontiguousarray(np.atleast_2d(np.asarray(batch_indices)), dtype=np.int64)
+
+    result = cycloid_core.adam_minimize(
+        to_interior(interior),
+        to_curve(dataset),
+        params,
+        limits,
+        alpha=float(adam.alpha),
+        beta1=float(adam.beta1),
+        beta2=float(adam.beta2),
+        epsilon=float(adam.epsilon),
+        decay=float(adam.decay),
+        batch_size=int(batch_size),
+        threshold=float(threshold),
+        max_iterations=int(max_iterations),
+        patience=None if patience is None else max(int(patience), 0),
+        loss_window=int(loss_window),
+        min_improvement=float(min_improvement),
+        gradient_step=float(gradient_step),
+        rescore_count=None if rescore_count is None else int(rescore_count),
+        seed=int(seed) % 2 ** 64,
+        batch_indices=batch_indices)
+
+    best_case = dict(loss=np.float64(result['best_loss']), parameters=result['best_parameters'])
+    if result['best_batch_loss'] is not None:
+        best_case['batchLoss'] = np.float64(result['best_batch_loss'])
+    final_case = dict(loss=np.float64(result['final_loss']), parameters=result['final_parameters'])
+
+    return result['losses'], best_case, final_case, result['history']
+
+
+def rank_fits(history, dataset, interior, candidates=25, min_separation=0.01) -> np.ndarray:
+    """Rust version of `fitting.rank_fits_on_full_curve`."""
+    rows = np.ascontiguousarray(np.array(history, dtype=np.float64))
+
+    return cycloid_core.rank_fits(to_interior(interior), to_curve(dataset), rows, max(int(candidates), 0),
+                                  float(min_separation))

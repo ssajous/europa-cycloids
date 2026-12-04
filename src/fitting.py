@@ -537,6 +537,19 @@ def rank_fits_on_full_curve(history, dataset, interior, candidates=25, min_separ
     :return: array with the same columns as history for the candidates, where loss is the full dataset loss, sorted
     from lowest to highest loss
     """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.rank_fits(history, dataset, interior, candidates=candidates,
+                                      min_separation=min_separation)
+
+    return rank_fits_on_full_curve_py(history, dataset, interior, candidates=candidates,
+                                      min_separation=min_separation)
+
+
+def rank_fits_on_full_curve_py(history, dataset, interior, candidates=25, min_separation=0.01):
+    """
+    Python reference implementation of rank_fits_on_full_curve.
+    """
     rows = np.array(history, dtype=float)
     rows = rows[~np.isnan(rows[:, 0])]
     rows = rows[np.argsort(rows[:, 0])]
@@ -737,10 +750,17 @@ class Adam:
                 loss_window=50,
                 min_improvement=0.01,
                 full_loss_function=None,
-                rescore_count=10):
+                rescore_count=10,
+                seed=None,
+                batch_indices=None):
         """
         Attempts to find a set of parameters that provides the minimum loss based on an objective function against a
         data set.
+
+        The whole loop runs in the Rust extension when the Rust backend is selected (see backend.py),
+        objective_function is test_stress_parameters and full_loss_function is None or calc_full_curve_loss. Progress
+        lines are then printed when the fit has finished rather than while it runs. Any other objective or full loss
+        function runs the Python loop.
 
         :param objective_function: function that can accept a data sample and calculate a loss value, error gradient,
                and error vector.  The signature is function(data_sample, full_dataset, parameters, delta_parameters,
@@ -767,9 +787,81 @@ class Adam:
                with the lowest batch losses (plus the final iteration) on the whole dataset. Without it the best case
                is the lowest single-batch loss, which favours batches that happened to draw easy points.
         :param rescore_count: Number of iterations re-scored when full_loss_function is provided
+        :param seed: Optional seed for drawing batches, to make a fit repeatable. Without it batches follow numpy's
+               global random state. The two backends draw different batches for the same seed.
+        :param batch_indices: Optional array with one row of dataset row positions per iteration, used as the batches
+               instead of random draws (batch_size is then ignored). Meant for comparing runs step by step.
         :return: tuple which includes the history of loss values, the best-case lowest loss with parameters used,
                  the loss and params used for the last iteration, and a full history of losses and parameters used
         """
+        if self._runs_in_rust(objective_function, full_loss_function, threshold, max_iterations, loss_window,
+                              rescore_count):
+            import rust_backend
+            result = rust_backend.adam_minimize(
+                self, dataset, starting_params, interior, constraints, batch_size, threshold, max_iterations,
+                patience, loss_window, min_improvement, None if full_loss_function is None else rescore_count,
+                GRADIENT_STEP, seed=seed, batch_indices=batch_indices)
+            self._print_progress(result[3], max_iterations, verbose, info_frequency)
+
+            return result
+
+        return self._minimize_py(
+            objective_function, dataset, starting_params, interior, constraints=constraints, batch_size=batch_size,
+            threshold=threshold, max_iterations=max_iterations, verbose=verbose, info_frequency=info_frequency,
+            patience=patience, loss_window=loss_window, min_improvement=min_improvement,
+            full_loss_function=full_loss_function, rescore_count=rescore_count, seed=seed,
+            batch_indices=batch_indices)
+
+    @staticmethod
+    def _runs_in_rust(objective_function, full_loss_function, threshold, max_iterations, loss_window, rescore_count):
+        if not backend.use_rust():
+            return False
+        if objective_function is not test_stress_parameters:
+            return False
+        if full_loss_function is not None and full_loss_function is not calc_full_curve_loss:
+            return False
+
+        # Runs that never iterate, and the negative slice arguments Python allows, are left to the Python loop
+        return max_iterations >= 1 and threshold < 100 and loss_window >= 0 and rescore_count >= 0
+
+    @staticmethod
+    def _print_progress(history, max_iterations, verbose, info_frequency):
+        """
+        Prints the lines the Python loop prints while it runs, from the history of a finished fit.
+        """
+        losses = history[:, 0]
+        window_size = 25
+        for time in range(1, len(history) + 1):
+            if verbose or time % info_frequency == 0:
+                avg_loss = np.average(losses[max(time - window_size, 0):time])
+                print(f'Iteration {time}/{max_iterations} -- Loss Output: {losses[time - 1]} -- '
+                      f'Moving Avg Loss: {avg_loss}')
+                print(f'\tParameters used: {history[time - 1, 1:]}')
+
+    def _minimize_py(
+                self,
+                objective_function,
+                dataset,
+                starting_params,
+                interior,
+                constraints=[{}, {}, {}],
+                batch_size=32,
+                threshold=0.01,
+                max_iterations=10000,
+                verbose=False,
+                info_frequency=150,
+                patience=200,
+                loss_window=50,
+                min_improvement=0.01,
+                full_loss_function=None,
+                rescore_count=10,
+                seed=None,
+                batch_indices=None):
+        """
+        Python reference implementation of minimize.
+        """
+        sampler = None if seed is None else np.random.RandomState(seed)
+
         params = np.array(starting_params, dtype=float)
         old_params = np.zeros_like(params)
         previous_error_vector = np.random.randn(batch_size)
@@ -787,7 +879,10 @@ class Adam:
         loss = 100
         time = 1
         while loss > threshold and time < max_iterations + 1:
-            batch = dataset.sample(batch_size)
+            if batch_indices is not None:
+                batch = dataset.iloc[batch_indices[time - 1]]
+            else:
+                batch = dataset.sample(batch_size, random_state=sampler)
 
             delta_params = params - old_params
             loss, gradient, previous_error_vector = objective_function(batch, dataset, params, delta_params,

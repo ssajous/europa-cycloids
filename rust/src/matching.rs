@@ -35,6 +35,10 @@ pub enum FitError {
     ParameterCount(usize),
     NoCusps,
     ColumnLengths,
+    /// A batch larger than the curve was asked for
+    BatchSize { batch_size: usize, points: usize },
+    /// The batch rows given for a fit cannot be used
+    BatchIndices(String),
 }
 
 impl fmt::Display for FitError {
@@ -46,6 +50,11 @@ impl fmt::Display for FitError {
             }
             FitError::NoCusps => f.write_str("the dataset has no cusp points (no rows with isCusp set)"),
             FitError::ColumnLengths => f.write_str("curve columns must all have the same length"),
+            FitError::BatchSize { batch_size, points } => write!(
+                f,
+                "Cannot take a larger sample than population: batch_size is {batch_size} but the curve has {points} points"
+            ),
+            FitError::BatchIndices(message) => f.write_str(message),
         }
     }
 }
