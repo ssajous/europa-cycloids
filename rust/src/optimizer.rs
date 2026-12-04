@@ -222,6 +222,7 @@ fn nan_last(left: f64, right: f64) -> Ordering {
 ///
 /// Batches are drawn with a generator seeded by `seed`, unless `batch_rows` gives the rows of the curve to use at
 /// each iteration.
+#[allow(clippy::too_many_arguments)]
 pub fn minimize(
     interior: &Interior,
     curve: &Curve,

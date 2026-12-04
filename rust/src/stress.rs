@@ -116,13 +116,12 @@ pub fn principal(thth: f64, phph: f64, thph: f64) -> (f64, f64) {
         (sig_theta_kpa, zeta_cw + (PI / 2.0))
     };
 
-    let heading2;
-    if heading >= 2.0 * PI {
+    let heading2 = if heading >= 2.0 * PI {
         heading -= 2.0 * PI;
-        heading2 = heading + PI;
+        heading + PI
     } else {
-        heading2 = heading - PI;
-    }
+        heading - PI
+    };
 
     let big_heading = if heading > heading2 { heading } else { heading2 };
 
@@ -486,72 +485,88 @@ pub struct StressField {
     pub time: Vec<i64>,
 }
 
-impl StressField {
-    /// For every row, the largest stress its location reaches over the orbit and the row's stress as a fraction of
-    /// it (the `overallMaxStress` and `stressPctOfMax` columns). `steps` is the number of rows per location.
-    pub fn stress_level_of_total(&self, steps: usize) -> (Vec<f64>, Vec<f64>) {
-        let mut overall_max = Vec::with_capacity(self.stress.len());
-        let mut pct_of_max = Vec::with_capacity(self.stress.len());
-
-        for location in self.stress.chunks(steps.max(1)) {
-            let max = location.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            for &stress in location {
-                overall_max.push(max);
-                pct_of_max.push(stress / max);
-            }
-        }
-
-        (overall_max, pct_of_max)
-    }
-}
-
 /// Rounds `value` to the nearest multiple of `base`, with halves going to the even multiple (Python's `round`).
 #[inline]
 pub fn round_heading(value: f64, base: f64) -> f64 {
     base * (value / base).round_ties_even()
 }
 
-/// Fills `stress` (kPa) and `heading` (degrees) for every time step at one location.
-fn point_series(
-    interior: &Interior,
-    context: Option<(&FieldContext, &TimeTable)>,
-    params: &FieldParams,
-    lon_deg_west: f64,
-    lat_deg: f64,
-    stress: &mut [f64],
-    heading: &mut [f64],
-) -> Result<(), StressError> {
-    match context {
-        Some((context, table)) => {
-            let harmonics = context.harmonics(lon_deg_west, lat_deg);
-            for step in 0..params.steps {
-                let (value, direction) = harmonics.stress_at(table, step);
-                stress[step] = value;
-                heading[step] = direction.to_degrees();
-            }
-        }
-        None => {
-            let colat = (90.0 - lat_deg).to_radians();
-            let lon = (360.0 - lon_deg_west).to_radians();
-            for step in 0..params.steps {
-                let (value, direction) = get_stress(
-                    interior,
-                    Some(params.eccentricity),
-                    colat,
-                    lon,
-                    params.steps as f64,
-                    step as f64,
-                    params.obliquity_rad,
-                    params.phase_deg.to_radians(),
-                    params.nsr_rad,
-                )?;
-                stress[step] = value;
-                heading[step] = direction.to_degrees();
-            }
-        }
+/// Computes the stress over one orbit at single locations, for one set of field parameters.
+pub struct FieldSeries<'a> {
+    interior: &'a Interior,
+    params: FieldParams,
+    table: TimeTable,
+    /// The harmonic fast path, which covers the diurnal stress only; `None` uses the scalar equations
+    context: Option<FieldContext>,
+}
+
+impl<'a> FieldSeries<'a> {
+    pub fn new(interior: &'a Interior, params: &FieldParams) -> Result<Self, StressError> {
+        let context = if params.nsr_rad == 0.0 {
+            Some(FieldContext::new(interior, params)?)
+        } else {
+            interior.check_modes()?;
+            interior.check_nsr_modes()?;
+            None
+        };
+
+        Ok(FieldSeries { interior, params: *params, table: TimeTable::new(params.steps), context })
     }
 
-    Ok(())
+    pub fn steps(&self) -> usize {
+        self.params.steps
+    }
+
+    /// Fills `stress` (kPa) and `heading` (degrees) for every time step at one location.
+    pub fn fill(
+        &self,
+        lon_deg_west: f64,
+        lat_deg: f64,
+        stress: &mut [f64],
+        heading: &mut [f64],
+    ) -> Result<(), StressError> {
+        let params = &self.params;
+
+        match &self.context {
+            Some(context) => {
+                let harmonics = context.harmonics(lon_deg_west, lat_deg);
+                for step in 0..params.steps {
+                    let (value, direction) = harmonics.stress_at(&self.table, step);
+                    stress[step] = value;
+                    heading[step] = direction.to_degrees();
+                }
+            }
+            None => {
+                let colat = (90.0 - lat_deg).to_radians();
+                let lon = (360.0 - lon_deg_west).to_radians();
+                for step in 0..params.steps {
+                    let (value, direction) = get_stress(
+                        self.interior,
+                        Some(params.eccentricity),
+                        colat,
+                        lon,
+                        params.steps as f64,
+                        step as f64,
+                        params.obliquity_rad,
+                        params.phase_deg.to_radians(),
+                        params.nsr_rad,
+                    )?;
+                    stress[step] = value;
+                    heading[step] = direction.to_degrees();
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// The order in which a stress field lists its locations: by latitude, then by longitude. Python sorts the finished
+/// frame by lat, lon and time; ordering the locations first gives the same rows.
+pub fn field_order(lon: &[f64], lat: &[f64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lon.len()).collect();
+    order.sort_by(|&a, &b| lat[a].total_cmp(&lat[b]).then(lon[a].total_cmp(&lon[b])));
+    order
 }
 
 /// Tidal stress at every location over one full orbit. `lon` is degrees west and `lat` degrees latitude.
@@ -567,19 +582,8 @@ pub fn stress_field(
     let steps = params.steps;
     let points = lon.len();
 
-    // The fast path covers the diurnal stress only
-    let table = TimeTable::new(steps);
-    let context = if params.nsr_rad == 0.0 {
-        Some(FieldContext::new(interior, params)?)
-    } else {
-        interior.check_modes()?;
-        interior.check_nsr_modes()?;
-        None
-    };
-
-    // Python sorts the finished frame by lat, lon and time; ordering the points first gives the same rows
-    let mut order: Vec<usize> = (0..points).collect();
-    order.sort_by(|&a, &b| lat[a].total_cmp(&lat[b]).then(lon[a].total_cmp(&lon[b])));
+    let series = FieldSeries::new(interior, params)?;
+    let order = field_order(lon, lat);
 
     let rows = points * steps;
     let mut field = StressField {
@@ -596,14 +600,14 @@ pub fn stress_field(
         return Ok(field);
     }
 
+    #[allow(clippy::type_complexity)]
     let fill = |(position, (stress, (heading, (category, delta)))): (
         usize,
         (&mut [f64], (&mut [f64], (&mut [f64], &mut [f64]))),
     )|
      -> Result<(), StressError> {
         let point = order[position];
-        let context = context.as_ref().map(|context| (context, &table));
-        point_series(interior, context, params, lon[point], lat[point], stress, heading)?;
+        series.fill(lon[point], lat[point], stress, heading)?;
 
         for step in 0..steps {
             category[step] = round_heading(heading[step], tolerance);

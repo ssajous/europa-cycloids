@@ -18,6 +18,9 @@ python = ["dep:pyo3", "dep:numpy"]
 pyo3 = { version = "0.30", optional = true }
 numpy = { version = "0.30", optional = true }
 rayon = "1.12"
+# zlib-rs is pure Rust and compresses the stress field files about twice as fast as the default backend
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+ryu = "1.0.23"
 
 [profile.release]
 opt-level = 3

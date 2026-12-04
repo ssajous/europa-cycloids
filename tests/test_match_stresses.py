@@ -83,3 +83,65 @@ def test_rust_backend_does_not_call_python_match(interior, cycloids, monkeypatch
     data, loss = match('rust', cycloids['alex'].curve, [144.0, 0.7], interior)
 
     assert len(data) == 300 and np.isfinite(loss)
+
+
+def test_rust_writes_the_field_file_without_pandas(interior, cycloids, tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError('pandas wrote the stress field under the Rust backend')
+
+    monkeypatch.setattr(pd.DataFrame, 'to_csv', fail)
+    path = tmp_path / 'field.csv.gz'
+
+    match('rust', cycloids['alex'].curve, [144.0, 0.7], interior, save_stress_field=True, path=path)
+
+    assert path.stat().st_size > 0
+
+
+def test_saved_field_holds_the_exact_field_values(interior, cycloids, tmp_path):
+    # 900 points, enough for the file to be written in several compressed blocks
+    curve = cycloids['sidon'].curve
+    path = tmp_path / 'field.csv.gz'
+
+    match('rust', curve, [200.0, 0.4, 75.0], interior, save_stress_field=True, path=str(path))
+
+    shifted = curve.copy()
+    shifted['lon'] = shifted['lon'] + 75.0
+    with backend.using('rust'):
+        expected = tools.build_simon_stress_field(interior, shifted, phase_degrees=200.0, eccentricity=0.01,
+                                                  obliquity_radians=np.radians(0.4), nsr_radians=0, steps=360)
+    # The default float parser of read_csv can be one unit in the last place off
+    actual = pd.read_csv(path, float_precision='round_trip')
+
+    assert len(actual) == len(curve) * 360
+    pd.testing.assert_frame_equal(actual[list(expected.columns)], expected, check_exact=True)
+
+    overall_max = expected['stress'].to_numpy().reshape(-1, 360).max(axis=1).repeat(360)
+    np.testing.assert_array_equal(actual['overallMaxStress'], overall_max)
+    np.testing.assert_array_equal(actual['stressPctOfMax'], expected['stress'].to_numpy() / overall_max)
+
+
+def test_saved_field_is_readable_as_plain_gzip_text(interior, cycloids, tmp_path):
+    import gzip
+
+    curve = cycloids['sidon'].curve
+    path = tmp_path / 'field.csv.gz'
+    match('rust', curve, [144.0, 0.7], interior, save_stress_field=True, path=str(path))
+
+    with gzip.open(path, 'rt') as file:
+        lines = file.read().splitlines()
+
+    assert lines[0] == 'lon,lat,stress,heading,headingCategory,deltaStress,time,overallMaxStress,stressPctOfMax'
+    assert len(lines) == len(curve) * 360 + 1
+    assert all(line.count(',') == 8 for line in lines)
+    # Whole-number columns are written as integers
+    assert all(field.lstrip('-').isdigit() for line in lines[1:400] for field in (line.split(',')[4],
+                                                                                 line.split(',')[6]))
+
+
+@pytest.mark.parametrize('backend_name', ['python', 'rust'])
+def test_saving_into_a_missing_folder_raises(interior, cycloids, tmp_path, backend_name):
+    path = tmp_path / 'missing' / 'field.csv.gz'
+
+    with pytest.raises(OSError):
+        match(backend_name, cycloids['alex'].curve.iloc[::25], [144.0, 0.7], interior, save_stress_field=True,
+              path=str(path))

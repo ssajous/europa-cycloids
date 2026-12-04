@@ -5,11 +5,14 @@
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use std::path::{Path, PathBuf};
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::bezier;
+use crate::fieldfile::{self, FieldFileError};
 use crate::matching::{self, Evaluator, FitError, ModelParams};
 use crate::metrics;
 use crate::optimizer::{self, Adam, Constraint, FitOptions, StopRules};
@@ -21,6 +24,29 @@ fn stress_error(error: StressError) -> PyErr {
 
 fn fit_error(error: FitError) -> PyErr {
     PyValueError::new_err(error.to_string())
+}
+
+/// An error from matching a curve and, optionally, saving its stress field.
+enum MatchError {
+    Fit(FitError),
+    File(FieldFileError),
+}
+
+impl From<FitError> for MatchError {
+    fn from(error: FitError) -> Self {
+        MatchError::Fit(error)
+    }
+}
+
+impl From<MatchError> for PyErr {
+    fn from(error: MatchError) -> Self {
+        match error {
+            MatchError::Fit(error) => fit_error(error),
+            MatchError::File(FieldFileError::Stress(error)) => stress_error(error),
+            // Becomes the matching OSError subclass, such as FileNotFoundError
+            MatchError::File(FieldFileError::Io(error)) => error.into(),
+        }
+    }
 }
 
 /// Interior structure of the satellite, holding the values of `utils.Interior`.
@@ -254,6 +280,7 @@ fn point_errors<'py>(
 
 /// Loss, central finite-difference gradient and per-point errors. Mirrors `fitting.test_stress_parameters`.
 #[pyfunction]
+#[allow(clippy::type_complexity)]
 fn loss_and_gradient<'py>(
     py: Python<'py>,
     interior: &PyInterior,
@@ -304,15 +331,14 @@ struct MatchedCurve {
     stress_error: Vec<f64>,
     time_error: Vec<f64>,
     metrics: metrics::FitMetrics,
-    field: Option<(stress::StressField, Vec<f64>, Vec<f64>)>,
 }
 
 fn match_curve(
     interior: &stress::Interior,
     curve: &matching::Curve,
     params_degrees: &[f64],
-    with_field: bool,
-) -> Result<MatchedCurve, FitError> {
+    field_path: Option<&Path>,
+) -> Result<MatchedCurve, MatchError> {
     let model = ModelParams::from_degrees(params_degrees)?;
     let evaluation = Evaluator::new(interior).evaluate(curve, &curve.cusps(), &model, true)?;
 
@@ -327,15 +353,11 @@ fn match_curve(
     let metrics =
         metrics::fit_metrics(&lon, &lat, &observed_heading, &stress, &arc_number, interior.radius / 1000.0);
 
-    let field = if with_field {
+    if let Some(path) = field_path {
         let shifted: Vec<f64> = curve.lon.iter().map(|lon| lon + model.longitude_deg).collect();
-        let params = model.field_params();
-        let field = stress::stress_field(interior, &shifted, &curve.lat, &params, 1.0)?;
-        let (overall_max, pct_of_max) = field.stress_level_of_total(params.steps);
-        Some((field, overall_max, pct_of_max))
-    } else {
-        None
-    };
+        fieldfile::write_stress_field(path, interior, &shifted, &curve.lat, &model.field_params(), 1.0)
+            .map_err(MatchError::File)?;
+    }
 
     Ok(MatchedCurve {
         loss: evaluation.loss,
@@ -355,25 +377,23 @@ fn match_curve(
         stress_error: vec![evaluation.stress_error; rows.len()],
         time_error: evaluation.time_errors,
         metrics,
-        field,
     })
 }
 
 /// Matches every point of a curve against the stress field for parameters in degrees (phase, obliquity and
-/// optionally a longitude offset). Returns the columns of `fitting.match_stresses`, the loss, and with `with_field`
-/// the full stress field.
+/// optionally a longitude offset). Returns the columns of `fitting.match_stresses` and the loss. With `field_path`
+/// the full stress field of the curve is also written there as a gzip-compressed CSV.
 #[pyfunction]
-#[pyo3(signature = (interior, curve, params_degrees, with_field=false))]
-#[allow(clippy::type_complexity)]
+#[pyo3(signature = (interior, curve, params_degrees, field_path=None))]
 fn match_stresses<'py>(
     py: Python<'py>,
     interior: &PyInterior,
     curve: &PyCurve,
     params_degrees: Vec<f64>,
-    with_field: bool,
-) -> PyResult<(Bound<'py, PyDict>, f64, Option<Bound<'py, PyDict>>)> {
+    field_path: Option<PathBuf>,
+) -> PyResult<(Bound<'py, PyDict>, f64)> {
     let (interior, curve) = (&interior.inner, &curve.inner);
-    let matched = py.detach(|| match_curve(interior, curve, &params_degrees, with_field)).map_err(fit_error)?;
+    let matched = py.detach(|| match_curve(interior, curve, &params_degrees, field_path.as_deref()))?;
 
     let columns = PyDict::new(py);
     columns.set_item("pointNumber", matched.point_number.into_pyarray(py))?;
@@ -403,17 +423,7 @@ fn match_stresses<'py>(
     columns.set_item("headingChangeRate", matched.metrics.heading_change_rate.into_pyarray(py))?;
     columns.set_item("headingAcceleration", matched.metrics.heading_acceleration.into_pyarray(py))?;
 
-    let field = match matched.field {
-        Some((field, overall_max, pct_of_max)) => {
-            let field_columns = field_columns(py, field)?;
-            field_columns.set_item("overallMaxStress", overall_max.into_pyarray(py))?;
-            field_columns.set_item("stressPctOfMax", pct_of_max.into_pyarray(py))?;
-            Some(field_columns)
-        }
-        None => None,
-    };
-
-    Ok((columns, matched.loss, field))
+    Ok((columns, matched.loss))
 }
 
 /// Rows of equal width as a 2-D array; an empty set of rows keeps the given width.

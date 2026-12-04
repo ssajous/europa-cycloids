@@ -27,7 +27,7 @@ pub const MIN_VALUES: [f64; 3] = [0.0, 0.1, 0.0];
 pub const MAX_VALUES: [f64; 3] = [360.0, 1.0, 360.0];
 
 /// Point sets with at least this many points are matched on the rayon thread pool.
-const PARALLEL_POINT_THRESHOLD: usize = 512;
+const PARALLEL_POINT_THRESHOLD: usize = 128;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FitError {

@@ -3,6 +3,8 @@
 This is the only module that imports `cycloid_core`. Each function here has the same inputs and outputs as the Python
 function it stands in for; `fitting` and `StressTools` call these when `backend.use_rust()` is true.
 """
+import os
+
 import numpy as np
 import pandas as pd
 
@@ -123,14 +125,15 @@ def calc_full_curve_losses(dataset, params_rows, interior) -> np.ndarray:
 
 
 def match_stresses(batch, params, interior, save_stress_field=False, path='./output/stressfield.csv.gz'):
-    """Rust version of `fitting.match_stresses`. `params` are in degrees: phase, obliquity and optionally longitude."""
-    columns, loss, field = cycloid_core.match_stresses(to_interior(interior), to_curve(batch), _params(params),
-                                                       with_field=bool(save_stress_field))
+    """
+    Rust version of `fitting.match_stresses`. `params` are in degrees: phase, obliquity and optionally longitude.
 
-    if save_stress_field:
-        field = pd.DataFrame(field)
-        field['headingCategory'] = field['headingCategory'].astype(np.int64)
-        field.to_csv(path, index=False, compression='gzip')
+    The stress field file is written by the extension itself: a curve of 9000 points has a field of 3.2 million rows,
+    which takes pandas about half a minute to write.
+    """
+    field_path = os.fspath(path) if save_stress_field else None
+    columns, loss = cycloid_core.match_stresses(to_interior(interior), to_curve(batch), _params(params),
+                                                field_path=field_path)
 
     return pd.DataFrame(columns), np.float64(loss)
 
