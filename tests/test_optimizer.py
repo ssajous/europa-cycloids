@@ -1,5 +1,6 @@
 """The Rust Adam loop and fit ranking must reproduce the Python reference."""
 import re
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -33,24 +34,43 @@ def minimize(backend_name, dataset, interior, start=(0.4, 0.67), objective=None,
                                                              list(start), interior, **settings)
 
 
-def replay_in_python(history, dataset, interior, **options):
+def replay_in_python(history, dataset, interior, redrawn=None, draws=None, **options):
     """
     Runs the Python loop along a trajectory that is already known: at each iteration the Python objective is
     evaluated at the parameters `history` has for that iteration, and the loop applies its own Adam update to the
     result. The loop's parameters then reproduce the trajectory only if every update, constraint and stopping
     decision agrees with the one that produced `history`.
 
-    Two free-running loops are not compared directly because a fit amplifies rounding differences (roughly a hundred
-    times per iteration on some curves), which says nothing about whether the two loops implement the same steps.
+    Two free-running loops are not compared on every curve because a fit amplifies rounding differences (roughly a
+    hundred times per iteration on some curves), which says nothing about whether the two loops implement the same
+    steps.
+
+    `redrawn` is `(parameter index, minimum, maximum)` of a parameter with an `unstick` constraint. The two loops
+    redraw such a parameter with different random number generators, so when the Python loop redraws it is handed
+    the value the trajectory has next. The trajectory is then reproduced only if the Python loop redraws at the
+    iterations where the trajectory did: a redraw it misses leaves its own value in place, and one the trajectory
+    lacks would need a value outside the range, which the caller checks for. Every value handed out is appended to
+    `draws`, so that the caller can also check that the Python loop only redraws when it has left the range.
     """
-    rows = iter(history)
+    evaluated = 0
 
     def objective(batch, full_dataset, params, param_diff, previous_error, interior_structure):
-        return fitting.test_stress_parameters_py(batch, full_dataset, next(rows)[1:], param_diff, previous_error,
-                                                 interior_structure)
+        nonlocal evaluated
+        evaluated += 1
+        return fitting.test_stress_parameters_py(batch, full_dataset, history[evaluated - 1][1:], param_diff,
+                                                 previous_error, interior_structure)
 
-    result = minimize('python', dataset, interior, objective=objective, **options)
-    assert next(rows, None) is None, 'the Python loop stopped before the end of the trajectory'
+    def next_value_in_trajectory():
+        index, low, high = redrawn
+        # After the last iteration the redrawn value is not part of the trajectory any more
+        value = history[evaluated][1 + index] if evaluated < len(history) else low
+        if draws is not None:
+            draws.append(value)
+        return (value - low) / (high - low)
+
+    with mock.patch.object(np.random, 'rand', next_value_in_trajectory if redrawn else np.random.rand):
+        result = minimize('python', dataset, interior, objective=objective, **options)
+    assert evaluated == len(history), 'the Python loop stopped before the end of the trajectory'
 
     return result
 
@@ -111,11 +131,16 @@ def test_every_step_with_longitude_matches_python(cycloids, interior):
     assert_same_fit(actual, expected)
 
 
-def test_first_steps_of_a_free_running_fit_match_python(alex, alex_batches, interior, rust_fit):
-    expected = minimize('python', alex, interior, batch_indices=alex_batches, max_iterations=4,
-                        full_loss_function=None)
+def test_a_free_running_fit_matches_python(alex, alex_batches, interior, rust_fit):
+    # On this curve the two loops stay together for the whole run; see replay_in_python for why that is not a given
+    losses, _, final_case, history = minimize('python', alex, interior, batch_indices=alex_batches,
+                                              full_loss_function=None)
 
-    np.testing.assert_allclose(rust_fit[3][:4], expected[3], rtol=1e-6)
+    assert history.shape == (ITERATIONS, 3)
+    np.testing.assert_allclose(rust_fit[3], history, rtol=1e-6)
+    np.testing.assert_allclose(rust_fit[0], losses, rtol=1e-6)
+    np.testing.assert_allclose(rust_fit[2]['loss'], final_case['loss'], rtol=1e-6)
+    np.testing.assert_allclose(rust_fit[2]['parameters'], final_case['parameters'], rtol=1e-6)
 
 
 def test_rust_loop_does_not_call_python(alex, interior, monkeypatch):
@@ -246,16 +271,62 @@ def test_threshold_stops_the_loop(alex, interior):
     assert np.all(losses[:-1] > 50)
 
 
-def test_unstick_constraint_keeps_parameters_inside_their_range(alex, interior):
+def test_threshold_stops_at_the_same_iteration_as_python(alex, alex_batches, interior, rust_fit):
+    # A threshold that the fit first gets under about a third of the way through
+    threshold = np.min(rust_fit[0][:20]) + 1e-6
+    stop = int(np.argmax(rust_fit[0] <= threshold)) + 1
+    assert 5 < stop <= 20
+    options = dict(threshold=threshold, batch_indices=alex_batches, full_loss_function=None)
+
+    actual = minimize('rust', alex, interior, **options)
+    expected = replay_in_python(actual[3], alex, interior, **options)
+
+    assert len(actual[0]) == stop
+    assert actual[2]['loss'] <= threshold
+    assert_same_fit(actual, expected)
+
+
+@pytest.mark.parametrize('backend_name', ['python', 'rust'])
+def test_unstick_constraint_keeps_parameters_inside_their_range(alex, interior, backend_name):
     constraints = [dict(minValue=0.39, maxValue=0.41, unstick=True), dict(minValue=0.6, maxValue=0.7)]
 
-    _, best_case, final_case, history = minimize('rust', alex, interior, constraints=constraints, max_iterations=40,
-                                                 seed=9)
+    _, best_case, final_case, history = minimize(backend_name, alex, interior, constraints=constraints,
+                                                 max_iterations=12, seed=9, full_loss_function=None)
 
     assert np.all((history[:, 1] >= 0.39) & (history[:, 1] <= 0.41))
     assert np.all((history[:, 2] >= 0.6) & (history[:, 2] <= 0.7))
     # The phase moves 0.05 on the first step, so it must have been redrawn inside the range at least once
     assert len(np.unique(history[:, 1])) > 2
+
+
+def test_unstick_redraws_at_the_same_iterations_as_python(alex, alex_batches, interior, monkeypatch):
+    low, high = 0.36, 0.44
+    constraints = [dict(minValue=low, maxValue=high, unstick=True), dict(minValue=0.6, maxValue=0.7)]
+    options = dict(constraints=constraints, max_iterations=30, batch_indices=alex_batches[:30],
+                   full_loss_function=None)
+
+    actual = minimize('rust', alex, interior, **options)
+    history = actual[3]
+    assert np.all((history[:, 1] >= low) & (history[:, 1] <= high))
+
+    # Where the phase stood when the Python loop applied the constraints: outside the range means a redraw
+    adjust_parameters = fitting.Adam.adjust_parameters
+    stepped_to = []
+
+    def recording_adjust_parameters(params, limits):
+        stepped_to.append(params[0])
+        return adjust_parameters(params, limits)
+
+    monkeypatch.setattr(fitting.Adam, 'adjust_parameters', staticmethod(recording_adjust_parameters))
+    draws = []
+    expected = replay_in_python(history, alex, interior, redrawn=(0, low, high), draws=draws, **options)
+
+    # The fit leaves the range at both ends, and also takes steps that stay inside it
+    stepped_to = np.array(stepped_to)
+    assert np.sum(stepped_to > high) >= 1 and np.sum(stepped_to < low) >= 2
+    assert np.sum((stepped_to >= low) & (stepped_to <= high)) >= 5
+    assert len(draws) == np.sum((stepped_to > high) | (stepped_to < low))
+    assert_same_fit(actual, expected)
 
 
 def test_missing_constraint_raises_like_python(alex, interior):
