@@ -1,0 +1,8 @@
+.venv/
+venv/
+**/__pycache__/
+**/.ipynb_checkpoints/
+src/cache/
+src/output/
+.git
+.claude/

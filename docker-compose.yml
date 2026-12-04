@@ -1,12 +1,9 @@
-version : '3.7'
-
 services:
   notebook:
     build: ./
     ports:
       - 8899:8888
     volumes:
-      - ./src:/home/jovyan/work
+      - ./src:/app/src
     environment:
-      - PYTHONPATH=/home/jovyan/work/
-      - PASSWORD=rhinos
+      - PYTHONPATH=/app/src
