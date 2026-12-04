@@ -21,3 +21,9 @@ perf.log
 venv/
 
 .venv/
+
+# Rust build output
+rust/target/
+
+# Scratch space for agent workflows
+.superpowers/

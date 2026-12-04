@@ -1,0 +1,7 @@
+//! Numerical core for fitting tidal stress models to Europa's cycloids.
+//!
+//! The modules here are plain Rust. The Python bindings live in `bindings` and are compiled only with the `python`
+//! feature (on by default), so the math can be tested with `cargo test --no-default-features`.
+
+#[cfg(feature = "python")]
+mod bindings;

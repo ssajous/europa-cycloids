@@ -1,0 +1,25 @@
+[package]
+name = "cycloid_core"
+version = "0.1.0"
+edition = "2021"
+description = "Numerical core for fitting tidal stress models to Europa's cycloids"
+publish = false
+
+[lib]
+name = "cycloid_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["python"]
+# The Python bindings. `cargo test --no-default-features` runs the pure Rust tests without needing libpython.
+python = ["dep:pyo3", "dep:numpy"]
+
+[dependencies]
+pyo3 = { version = "0.30", optional = true }
+numpy = { version = "0.30", optional = true }
+rayon = "1.12"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
