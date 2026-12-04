@@ -10,6 +10,7 @@ use pyo3::types::PyDict;
 
 use crate::bezier;
 use crate::matching::{self, Evaluator, FitError, ModelParams};
+use crate::metrics;
 use crate::stress::{self, FieldParams, StressError};
 
 fn stress_error(error: StressError) -> PyErr {
@@ -172,6 +173,10 @@ fn stress_field<'py>(
     let interior = &interior.inner;
     let field = py.detach(|| stress::stress_field(interior, &lon, &lat, &params, tolerance)).map_err(stress_error)?;
 
+    field_columns(py, field)
+}
+
+fn field_columns(py: Python<'_>, field: stress::StressField) -> PyResult<Bound<'_, PyDict>> {
     let columns = PyDict::new(py);
     columns.set_item("lon", field.lon.into_pyarray(py))?;
     columns.set_item("lat", field.lat.into_pyarray(py))?;
@@ -278,6 +283,137 @@ fn full_curve_losses<'py>(
     Ok(losses.into_pyarray(py))
 }
 
+/// The matched points of a curve with their fit metrics, for `fitting.match_stresses`.
+struct MatchedCurve {
+    loss: f64,
+    point_number: Vec<i64>,
+    lon: Vec<f64>,
+    lat: Vec<f64>,
+    time: Vec<i64>,
+    observed_heading: Vec<f64>,
+    stress_heading: Vec<f64>,
+    stress: Vec<f64>,
+    delta_heading: Vec<f64>,
+    is_cusp: Vec<bool>,
+    arc_number: Vec<i64>,
+    delta_stress: Vec<f64>,
+    overall_max_stress: Vec<f64>,
+    stress_pct_of_max: Vec<f64>,
+    stress_error: Vec<f64>,
+    time_error: Vec<f64>,
+    metrics: metrics::FitMetrics,
+    field: Option<(stress::StressField, Vec<f64>, Vec<f64>)>,
+}
+
+fn match_curve(
+    interior: &stress::Interior,
+    curve: &matching::Curve,
+    params_degrees: &[f64],
+    with_field: bool,
+) -> Result<MatchedCurve, FitError> {
+    let model = ModelParams::from_degrees(params_degrees)?;
+    let evaluation = Evaluator::new(interior).evaluate(curve, &curve.cusps(), &model, true)?;
+
+    let rows = &evaluation.rows;
+    let matches = &evaluation.matches;
+    let lon: Vec<f64> = rows.iter().map(|&row| curve.lon[row] + model.longitude_deg).collect();
+    let lat: Vec<f64> = rows.iter().map(|&row| curve.lat[row]).collect();
+    let observed_heading: Vec<f64> = rows.iter().map(|&row| curve.heading[row]).collect();
+    let arc_number: Vec<i64> = rows.iter().map(|&row| curve.arc_number[row]).collect();
+    let stress: Vec<f64> = matches.iter().map(|found| found.stress).collect();
+
+    let metrics =
+        metrics::fit_metrics(&lon, &lat, &observed_heading, &stress, &arc_number, interior.radius / 1000.0);
+
+    let field = if with_field {
+        let shifted: Vec<f64> = curve.lon.iter().map(|lon| lon + model.longitude_deg).collect();
+        let params = model.field_params();
+        let field = stress::stress_field(interior, &shifted, &curve.lat, &params, 1.0)?;
+        let (overall_max, pct_of_max) = field.stress_level_of_total(params.steps);
+        Some((field, overall_max, pct_of_max))
+    } else {
+        None
+    };
+
+    Ok(MatchedCurve {
+        loss: evaluation.loss,
+        point_number: rows.iter().map(|&row| curve.point_number[row]).collect(),
+        lon,
+        lat,
+        time: matches.iter().map(|found| found.time as i64).collect(),
+        observed_heading,
+        stress_heading: matches.iter().map(|found| found.heading).collect(),
+        stress,
+        delta_heading: matches.iter().map(|found| found.delta_heading).collect(),
+        is_cusp: rows.iter().map(|&row| curve.is_cusp[row]).collect(),
+        arc_number,
+        delta_stress: matches.iter().map(|found| found.delta_stress).collect(),
+        overall_max_stress: matches.iter().map(|found| found.overall_max_stress).collect(),
+        stress_pct_of_max: matches.iter().map(|found| found.stress_pct_of_max).collect(),
+        stress_error: vec![evaluation.stress_error; rows.len()],
+        time_error: evaluation.time_errors,
+        metrics,
+        field,
+    })
+}
+
+/// Matches every point of a curve against the stress field for parameters in degrees (phase, obliquity and
+/// optionally a longitude offset). Returns the columns of `fitting.match_stresses`, the loss, and with `with_field`
+/// the full stress field.
+#[pyfunction]
+#[pyo3(signature = (interior, curve, params_degrees, with_field=false))]
+#[allow(clippy::type_complexity)]
+fn match_stresses<'py>(
+    py: Python<'py>,
+    interior: &PyInterior,
+    curve: &PyCurve,
+    params_degrees: Vec<f64>,
+    with_field: bool,
+) -> PyResult<(Bound<'py, PyDict>, f64, Option<Bound<'py, PyDict>>)> {
+    let (interior, curve) = (&interior.inner, &curve.inner);
+    let matched = py.detach(|| match_curve(interior, curve, &params_degrees, with_field)).map_err(fit_error)?;
+
+    let columns = PyDict::new(py);
+    columns.set_item("pointNumber", matched.point_number.into_pyarray(py))?;
+    columns.set_item("lon", matched.lon.into_pyarray(py))?;
+    columns.set_item("lat", matched.lat.into_pyarray(py))?;
+    columns.set_item("time", matched.time.into_pyarray(py))?;
+    columns.set_item("heading_x", matched.observed_heading.into_pyarray(py))?;
+    columns.set_item("heading_y", matched.stress_heading.into_pyarray(py))?;
+    columns.set_item("stress", matched.stress.into_pyarray(py))?;
+    columns.set_item("deltaHeading", matched.delta_heading.into_pyarray(py))?;
+    columns.set_item("isCusp", matched.is_cusp.into_pyarray(py))?;
+    columns.set_item("arcNumber", matched.arc_number.into_pyarray(py))?;
+    columns.set_item("deltaStress", matched.delta_stress.into_pyarray(py))?;
+    columns.set_item("overallMaxStress", matched.overall_max_stress.into_pyarray(py))?;
+    columns.set_item("stressPctOfMax", matched.stress_pct_of_max.into_pyarray(py))?;
+    columns.set_item("stressError", matched.stress_error.into_pyarray(py))?;
+    columns.set_item("timeError", matched.time_error.into_pyarray(py))?;
+    columns.set_item("segLengthKm", matched.metrics.seg_length_km.into_pyarray(py))?;
+    columns.set_item("segLengthKmReverse", matched.metrics.seg_length_km_reverse.into_pyarray(py))?;
+    columns.set_item("cumulativeCycloidLength", matched.metrics.cumulative_cycloid_length.into_pyarray(py))?;
+    columns
+        .set_item("cumulativeCycloidLengthReverse", matched.metrics.cumulative_cycloid_length_reverse.into_pyarray(py))?;
+    columns.set_item("cumulativeArcLength", matched.metrics.cumulative_arc_length.into_pyarray(py))?;
+    columns.set_item("cumulativeArcLengthReverse", matched.metrics.cumulative_arc_length_reverse.into_pyarray(py))?;
+    columns.set_item("KStress", matched.metrics.k_stress.into_pyarray(py))?;
+    columns.set_item("KStressReverse", matched.metrics.k_stress_reverse.into_pyarray(py))?;
+    columns.set_item("headingChangeRate", matched.metrics.heading_change_rate.into_pyarray(py))?;
+    columns.set_item("headingAcceleration", matched.metrics.heading_acceleration.into_pyarray(py))?;
+
+    let field = match matched.field {
+        Some((field, overall_max, pct_of_max)) => {
+            let field_columns = field_columns(py, field)?;
+            field_columns.set_item("overallMaxStress", overall_max.into_pyarray(py))?;
+            field_columns.set_item("stressPctOfMax", pct_of_max.into_pyarray(py))?;
+            Some(field_columns)
+        }
+        None => None,
+    };
+
+    Ok((columns, matched.loss, field))
+}
+
 #[pymodule]
 fn cycloid_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyInterior>()?;
@@ -289,5 +425,6 @@ fn cycloid_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(point_errors, m)?)?;
     m.add_function(wrap_pyfunction!(loss_and_gradient, m)?)?;
     m.add_function(wrap_pyfunction!(full_curve_losses, m)?)?;
+    m.add_function(wrap_pyfunction!(match_stresses, m)?)?;
     Ok(())
 }

@@ -486,6 +486,25 @@ pub struct StressField {
     pub time: Vec<i64>,
 }
 
+impl StressField {
+    /// For every row, the largest stress its location reaches over the orbit and the row's stress as a fraction of
+    /// it (the `overallMaxStress` and `stressPctOfMax` columns). `steps` is the number of rows per location.
+    pub fn stress_level_of_total(&self, steps: usize) -> (Vec<f64>, Vec<f64>) {
+        let mut overall_max = Vec::with_capacity(self.stress.len());
+        let mut pct_of_max = Vec::with_capacity(self.stress.len());
+
+        for location in self.stress.chunks(steps.max(1)) {
+            let max = location.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            for &stress in location {
+                overall_max.push(max);
+                pct_of_max.push(stress / max);
+            }
+        }
+
+        (overall_max, pct_of_max)
+    }
+}
+
 /// Rounds `value` to the nearest multiple of `base`, with halves going to the even multiple (Python's `round`).
 #[inline]
 pub fn round_heading(value: f64, base: f64) -> f64 {

@@ -610,8 +610,30 @@ def add_metrics(stress, interior):
     return stress
 
 
-# noinspection DuplicatedCode
 def match_stresses(batch, params, interior, save_stress_field=False, path='./output/stressfield.csv.gz'):
+    """
+    Matches every point of a curve against the stress field for a set of parameters and adds the fit metrics. Runs in
+    the Rust extension unless the Python backend is selected (see backend.py).
+
+    :param batch: DataFrame of cycloid points to match
+    :param params: phase and obliquity in degrees, optionally followed by a longitude offset in degrees
+    :param interior: SIMON interior structure used to calculate tidal stress values
+    :param save_stress_field: When True the full stress field is written to path as a gzipped CSV
+    :param path: Where to write the stress field
+    :return: tuple with the DataFrame of matched points and the root mean squared error
+    """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.match_stresses(batch, params, interior, save_stress_field=save_stress_field, path=path)
+
+    return match_stresses_py(batch, params, interior, save_stress_field=save_stress_field, path=path)
+
+
+# noinspection DuplicatedCode
+def match_stresses_py(batch, params, interior, save_stress_field=False, path='./output/stressfield.csv.gz'):
+    """
+    Python reference implementation of match_stresses.
+    """
     if len(params) == 3:
         phase, obliquity, longitude = params
     else:
@@ -621,7 +643,7 @@ def match_stresses(batch, params, interior, save_stress_field=False, path='./out
     test_data = batch.copy()
     test_data['lon'] = test_data['lon'] + longitude
 
-    field = tools.get_simon_stress_field(
+    field = tools._get_simon_stress_field_py(
         interior,
         test_data,
         phase_degrees=phase,
@@ -632,7 +654,7 @@ def match_stresses(batch, params, interior, save_stress_field=False, path='./out
         steps=360)
 
     cusps = test_data.loc[test_data['isCusp']]
-    cusp_field = tools.build_simon_stress_field(
+    cusp_field = tools.build_simon_stress_field_py(
         interior,
         cusps,
         phase_degrees=phase,

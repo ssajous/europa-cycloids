@@ -5,6 +5,7 @@
 
 pub mod bezier;
 pub mod matching;
+pub mod metrics;
 pub mod stress;
 
 #[cfg(feature = "python")]
