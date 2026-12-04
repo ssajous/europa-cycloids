@@ -25,11 +25,20 @@ pub enum StressError {
     TooFewNsrModes,
     MissingNsrLoveNumbers,
     MismatchedModes,
+    /// The stress at a location (degrees west, degrees latitude) is not a number
+    NotANumber { lon: f64, lat: f64 },
 }
 
 impl fmt::Display for StressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            StressError::NotANumber { lon, lat } => {
+                return write!(
+                    f,
+                    "the stress at lon {lon}, lat {lat} is not a number: a coordinate or a model parameter is NaN \
+                     or infinite"
+                );
+            }
             StressError::TooFewModes => "Number of modes is disallowed",
             StressError::TooFewNsrModes => "Number of NSR modes is disallowed",
             StressError::MissingNsrLoveNumbers => "Interior has no elastic NSR Love numbers",
@@ -311,6 +320,12 @@ pub struct Harmonics {
 }
 
 impl Harmonics {
+    /// False when a coordinate or a model parameter that went into the coefficients was NaN or infinite.
+    #[inline]
+    pub fn is_finite(&self) -> bool {
+        self.cos.iter().chain(&self.sin).all(|value| value.is_finite())
+    }
+
     /// The θθ, φφ and θφ components at the time step whose `cos(nt)` and `sin(nt)` are given.
     #[inline(always)]
     pub fn components(&self, cos_nt: f64, sin_nt: f64) -> (f64, f64, f64) {
@@ -517,7 +532,8 @@ impl<'a> FieldSeries<'a> {
         self.params.steps
     }
 
-    /// Fills `stress` (kPa) and `heading` (degrees) for every time step at one location.
+    /// Fills `stress` (kPa) and `heading` (degrees) for every time step at one location. A heading that is not a
+    /// number is an error, as it is in the Python code (which fails when it rounds the heading).
     pub fn fill(
         &self,
         lon_deg_west: f64,
@@ -555,6 +571,10 @@ impl<'a> FieldSeries<'a> {
                     heading[step] = direction.to_degrees();
                 }
             }
+        }
+
+        if heading.iter().any(|direction| direction.is_nan()) {
+            return Err(StressError::NotANumber { lon: lon_deg_west, lat: lat_deg });
         }
 
         Ok(())
@@ -773,5 +793,24 @@ pub(crate) mod tests {
             get_stress(&interior, None, 1.0, 1.0, 360.0, 0.0, 0.01, 0.0, 0.0).unwrap_err(),
             StressError::TooFewModes
         );
+    }
+    #[test]
+    fn field_with_a_heading_that_is_not_a_number_is_an_error() {
+        let interior = interior1();
+        let params = FieldParams { phase_deg: 100.0, eccentricity: 0.01, obliquity_rad: 0.01, nsr_rad: 0.0, steps: 360 };
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            let error = stress_field(&interior, &[200.0, bad], &[10.0, 20.0], &params, 1.0).unwrap_err();
+            assert!(matches!(error, StressError::NotANumber { lat, .. } if lat == 20.0));
+            assert!(stress_field(&interior, &[200.0, 210.0], &[10.0, bad], &params, 1.0).is_err());
+
+            for nsr_rad in [0.0, 0.2] {
+                let bad_phase = FieldParams { phase_deg: bad, nsr_rad, ..params };
+                assert!(stress_field(&interior, &[200.0], &[10.0], &bad_phase, 1.0).is_err());
+            }
+        }
+
+        let message = stress_field(&interior, &[f64::NAN], &[20.0], &params, 1.0).unwrap_err().to_string();
+        assert!(message.starts_with("the stress at lon NaN, lat 20 is not a number"), "{message}");
     }
 }

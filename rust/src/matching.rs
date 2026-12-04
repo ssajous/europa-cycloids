@@ -34,11 +34,17 @@ pub enum FitError {
     Stress(StressError),
     ParameterCount(usize),
     NoCusps,
+    /// Every cusp's observed heading is NaN or infinite
+    NoCuspHeadings,
     ColumnLengths,
     /// A batch larger than the curve was asked for
     BatchSize { batch_size: usize, points: usize },
     /// The batch rows given for a fit cannot be used
     BatchIndices(String),
+    /// A model parameter is NaN or infinite
+    ParameterNotFinite(Vec<f64>),
+    /// The caller asked for the computation to stop
+    Interrupted,
 }
 
 impl fmt::Display for FitError {
@@ -49,12 +55,15 @@ impl fmt::Display for FitError {
                 write!(f, "expected 2 or 3 parameters (phase, obliquity and optionally longitude), got {count}")
             }
             FitError::NoCusps => f.write_str("the dataset has no cusp points (no rows with isCusp set)"),
+            FitError::NoCuspHeadings => f.write_str("no cusp point has a heading that is a finite number"),
             FitError::ColumnLengths => f.write_str("curve columns must all have the same length"),
             FitError::BatchSize { batch_size, points } => write!(
                 f,
                 "Cannot take a larger sample than population: batch_size is {batch_size} but the curve has {points} points"
             ),
             FitError::BatchIndices(message) => f.write_str(message),
+            FitError::ParameterNotFinite(params) => write!(f, "parameters must be finite numbers, got {params:?}"),
+            FitError::Interrupted => f.write_str("interrupted"),
         }
     }
 }
@@ -139,6 +148,15 @@ impl Curve {
     }
 }
 
+/// The Python code fails on a NaN or infinite parameter when it rounds the headings of the stress field.
+fn check_finite(params: &[f64]) -> Result<(), FitError> {
+    if params.iter().all(|value| value.is_finite()) {
+        Ok(())
+    } else {
+        Err(FitError::ParameterNotFinite(params.to_vec()))
+    }
+}
+
 /// Stress model parameters in physical units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModelParams {
@@ -155,6 +173,7 @@ impl ModelParams {
         if params.len() != 2 && params.len() != 3 {
             return Err(FitError::ParameterCount(params.len()));
         }
+        check_finite(params)?;
 
         let denormalize = |index: usize| params[index] * (MAX_VALUES[index] - MIN_VALUES[index]) + MIN_VALUES[index];
 
@@ -167,6 +186,10 @@ impl ModelParams {
 
     /// From phase, obliquity and optionally longitude in degrees.
     pub fn from_degrees(params: &[f64]) -> Result<Self, FitError> {
+        if params.len() == 2 || params.len() == 3 {
+            check_finite(params)?;
+        }
+
         match params {
             [phase, obliquity] => Ok(ModelParams { phase_deg: *phase, obliquity_deg: *obliquity, longitude_deg: 0.0 }),
             [phase, obliquity, longitude] => {
@@ -256,6 +279,10 @@ pub fn match_point_reference(
     observed_heading: f64,
     positive_only: bool,
 ) -> Option<PointMatch> {
+    if !observed_heading.is_finite() {
+        return None;
+    }
+
     let mut overall_max_stress = f64::NEG_INFINITY;
     let mut best: Option<(usize, f64, f64)> = None;
 
@@ -284,7 +311,7 @@ pub fn match_point_reference(
 
 /// Selects the time step whose stress heading is closest to the observed heading (highest stress on a tie, then the
 /// earliest step). With `positive_only`, steps without tensile stress are not eligible and `None` is returned when
-/// no step is.
+/// no step is. A point whose observed heading is NaN or infinite has no closest step and also gives `None`.
 pub fn match_point(
     harmonics: &Harmonics,
     table: &TimeTable,
@@ -292,6 +319,10 @@ pub fn match_point(
     positive_only: bool,
     scratch: &mut Scratch,
 ) -> Option<PointMatch> {
+    if !observed_heading.is_finite() {
+        return None;
+    }
+
     let steps = table.steps();
     if scratch.stress.len() != steps {
         *scratch = Scratch::new(steps);
@@ -441,10 +472,15 @@ impl<'a> Evaluator<'a> {
         points: &Curve,
         longitude_shift: f64,
         positive_only: bool,
-    ) -> Vec<Option<PointMatch>> {
+    ) -> Result<Vec<Option<PointMatch>>, FitError> {
         let match_row = |scratch: &mut Scratch, row: usize| {
-            let harmonics = context.harmonics(points.lon[row] + longitude_shift, points.lat[row]);
-            match_point(&harmonics, &self.table, points.heading[row], positive_only, scratch)
+            let (lon, lat) = (points.lon[row] + longitude_shift, points.lat[row]);
+            let harmonics = context.harmonics(lon, lat);
+            if !harmonics.is_finite() {
+                return Err(FitError::Stress(StressError::NotANumber { lon, lat }));
+            }
+
+            Ok(match_point(&harmonics, &self.table, points.heading[row], positive_only, scratch))
         };
 
         if points.len() >= PARALLEL_POINT_THRESHOLD {
@@ -474,10 +510,14 @@ impl<'a> Evaluator<'a> {
         let context = FieldContext::new(self.interior, &model.field_params())?;
 
         let cusp_shift = if shift_cusps { model.longitude_deg } else { 0.0 };
-        let cusp_matches = self.match_points(&context, cusps, cusp_shift, false);
+        let cusp_matches = self.match_points(&context, cusps, cusp_shift, false)?;
+        // A cusp has a match unless its heading is not a number. The Python code fails without any (on a `None`)
+        if cusp_matches.iter().all(Option::is_none) {
+            return Err(FitError::NoCuspHeadings);
+        }
         let stress_error = stress_error_coefficient(cusps, &cusp_matches);
 
-        let point_matches = self.match_points(&context, batch, model.longitude_deg, true);
+        let point_matches = self.match_points(&context, batch, model.longitude_deg, true)?;
 
         let mut rows = Vec::with_capacity(batch.len());
         let mut matches = Vec::with_capacity(batch.len());
@@ -721,6 +761,90 @@ mod tests {
     }
 
     #[test]
+    fn parameters_that_are_not_finite_are_an_error() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for params in [vec![bad, 0.5], vec![0.3, bad], vec![0.3, 0.5, bad]] {
+                assert!(matches!(ModelParams::from_normalized(&params), Err(FitError::ParameterNotFinite(_))));
+                assert!(matches!(ModelParams::from_degrees(&params), Err(FitError::ParameterNotFinite(_))));
+            }
+        }
+
+        let message = ModelParams::from_normalized(&[f64::NAN, 0.5]).unwrap_err().to_string();
+        assert_eq!(message, "parameters must be finite numbers, got [NaN, 0.5]");
+    }
+
+    #[test]
+    fn coordinates_that_are_not_finite_are_an_error_for_batch_points_and_cusps() {
+        let interior = interior1();
+        let evaluator = Evaluator::new(&interior);
+        let curve = sample_curve();
+        let model = ModelParams::from_normalized(&[0.4, 0.67]).unwrap();
+        let is_not_a_number =
+            |result: Result<Evaluation, FitError>| matches!(result, Err(FitError::Stress(StressError::NotANumber { .. })));
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            // Row 3 is an ordinary point, row 7 a cusp
+            for row in [3, 7] {
+                let mut bad_lon = curve.clone();
+                bad_lon.lon[row] = bad;
+                let mut bad_lat = curve.clone();
+                bad_lat.lat[row] = bad;
+
+                assert!(is_not_a_number(evaluator.evaluate(&bad_lon, &curve.cusps(), &model, false)));
+                assert!(is_not_a_number(evaluator.evaluate(&bad_lat, &curve.cusps(), &model, false)));
+            }
+
+            let mut bad_cusp = curve.clone();
+            bad_cusp.lon[7] = bad;
+            assert!(is_not_a_number(evaluator.evaluate(&curve, &bad_cusp.cusps(), &model, false)));
+        }
+    }
+
+    #[test]
+    fn a_point_whose_heading_is_not_finite_is_left_out() {
+        let interior = interior1();
+        let evaluator = Evaluator::new(&interior);
+        let curve = sample_curve();
+        let model = ModelParams::from_normalized(&[0.4, 0.67]).unwrap();
+
+        let rows: Vec<usize> = (0..curve.len()).filter(|&row| row != 3).collect();
+        let without = evaluator.evaluate(&curve.select(&rows), &curve.cusps(), &model, false).unwrap();
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut changed = curve.clone();
+            changed.heading[3] = bad;
+            let evaluation = evaluator.evaluate(&changed, &curve.cusps(), &model, false).unwrap();
+
+            assert_eq!(evaluation.rows, rows);
+            assert_eq!(evaluation.errors, without.errors);
+            assert_eq!(evaluation.loss, without.loss);
+
+            // A cusp without a heading does not count towards the cusp-to-cusp coefficient either
+            let table = TimeTable::new(STEPS);
+            let context = FieldContext::new(&interior, &model.field_params()).unwrap();
+            let harmonics = context.harmonics(210.0, -20.0);
+            assert_eq!(match_point(&harmonics, &table, bad, false, &mut Scratch::new(STEPS)), None);
+            assert_eq!(match_point_reference(&harmonics, &table, bad, false), None);
+        }
+    }
+
+    #[test]
+    fn cusps_without_any_heading_are_an_error() {
+        let interior = interior1();
+        let evaluator = Evaluator::new(&interior);
+        let curve = sample_curve();
+        let model = ModelParams::from_normalized(&[0.4, 0.67]).unwrap();
+        let mut cusps = curve.cusps();
+        cusps.heading.fill(f64::NAN);
+
+        assert_eq!(evaluator.evaluate(&curve, &cusps, &model, false).unwrap_err(), FitError::NoCuspHeadings);
+
+        // One cusp with a heading is enough
+        cusps.heading[2] = 200.0;
+        assert!(evaluator.evaluate(&curve, &cusps, &model, false).unwrap().loss.is_finite());
+    }
+
+    #[test]
     fn no_cusps_is_an_error() {
         let interior = interior1();
         let evaluator = Evaluator::new(&interior);
@@ -741,8 +865,8 @@ mod tests {
         let model = ModelParams::from_normalized(&[0.2, 0.9]).unwrap();
         let context = FieldContext::new(&interior, &model.field_params()).unwrap();
 
-        let parallel = evaluator.match_points(&context, &large, 0.0, true);
-        let serial = evaluator.match_points(&context, &small, 0.0, true);
+        let parallel = evaluator.match_points(&context, &large, 0.0, true).unwrap();
+        let serial = evaluator.match_points(&context, &small, 0.0, true).unwrap();
 
         for (index, found) in parallel.iter().enumerate() {
             assert_eq!(*found, serial[index % small.len()]);
