@@ -821,7 +821,10 @@ class Adam:
         if full_loss_function is not None and full_loss_function is not calc_full_curve_loss:
             return False
 
-        # Runs that never iterate, and the negative slice arguments Python allows, are left to the Python loop
+        # Runs that never iterate, and the None and negative slice arguments Python allows, are left to the Python loop
+        if loss_window is None or rescore_count is None:
+            return False
+
         return max_iterations >= 1 and threshold < 100 and loss_window >= 0 and rescore_count >= 0
 
     @staticmethod

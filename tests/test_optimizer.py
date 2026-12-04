@@ -326,3 +326,35 @@ def test_rank_fits_with_no_usable_rows_is_empty(alex, interior):
     ranked = rank('rust', history, alex, interior)
 
     assert ranked.shape == (0, 3)
+
+
+@pytest.mark.parametrize('options', [
+    dict(rescore_count=None),
+    dict(rescore_count=None, full_loss_function=None),
+    dict(loss_window=None, patience=None),
+], ids=str)
+def test_none_arguments_the_python_loop_accepts_still_work(alex, interior, options):
+    # rescore_count=None re-scores every iteration and loss_window is never read without patience
+    expected = minimize('python', alex, interior, max_iterations=2, seed=1, **options)
+    actual = minimize('rust', alex, interior, max_iterations=2, seed=1, **options)
+
+    assert len(actual[0]) == len(expected[0]) == 2
+    assert set(actual[1]) == set(expected[1])
+
+
+def test_default_seed_draw_does_not_depend_on_the_platform_integer_size(alex, interior, monkeypatch):
+    # With numpy 1.x on Windows the default integer is 32 bits and randint rejects larger bounds
+    randint = np.random.randint
+
+    def randint_with_32_bit_default(low, high=None, size=None, dtype=None):
+        if dtype is None:
+            if max(low, high or 0) > 2 ** 31 - 1:
+                raise ValueError('high is out of bounds for int32')
+            return randint(low, high, size)
+        return randint(low, high, size, dtype=dtype)
+
+    monkeypatch.setattr(np.random, 'randint', randint_with_32_bit_default)
+
+    losses, _, _, _ = minimize('rust', alex, interior, max_iterations=3)
+
+    assert len(losses) == 3

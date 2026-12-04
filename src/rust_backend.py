@@ -157,7 +157,8 @@ def adam_minimize(adam, dataset, starting_params, interior, constraints, batch_s
     limits = [_constraint(constraints[index]) for index in range(len(params))]
 
     if seed is None:
-        seed = np.random.randint(0, np.iinfo(np.int64).max)
+        # dtype is given because numpy's default integer is 32 bits on some platforms
+        seed = np.random.randint(0, np.iinfo(np.int64).max, dtype=np.int64)
     if batch_indices is not None:
         batch_indices = np.ascontiguousarray(np.atleast_2d(np.asarray(batch_indices)), dtype=np.int64)
 

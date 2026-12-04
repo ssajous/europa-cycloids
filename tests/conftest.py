@@ -27,6 +27,24 @@ def _restore_backend():
     backend.set_backend(previous)
 
 
+@pytest.fixture(scope='session', autouse=True)
+def _fresh_stress_field_cache(tmp_path_factory):
+    """
+    Points the Python reference's stress field cache at an empty temporary folder. joblib only notices edits to the
+    cached function itself, so src/cache could hand the parity tests a field computed before an edit to the stress
+    equations.
+    """
+    import joblib
+
+    import StressTools as tools
+
+    original = tools._get_simon_stress_field_py
+    memory = joblib.Memory(str(tmp_path_factory.mktemp('stress_field_cache')), verbose=0)
+    tools._get_simon_stress_field_py = memory.cache(tools.build_simon_stress_field_py)
+    yield
+    tools._get_simon_stress_field_py = original
+
+
 @pytest.fixture(scope='session')
 def interior():
     import utils
