@@ -65,7 +65,7 @@ cd rust && cargo clippy --all-targets
 ## Working-directory assumptions
 
 - Modules use flat imports (`import utils`, `import fitting`, `import curves.fitCurves`), so `src/` must be on `sys.path`.
-- Data, cache, and output paths are **relative to the current working directory**: `./obsData/...` in `cycloidData.py`, `./cache` (joblib) in `StressTools.py`/`cycloidData.py`, `./output/<subdir>/` in notebooks and `fitting.match_stresses`. Run everything with cwd = `src/`. Output subfolders are not auto-created; `src/output/` and `cache/` are gitignored.
+- Data, cache, and output paths are **relative to the current working directory**: `./obsData/...` in `cycloidData.py`, `./cache` (joblib) in `StressTools.py`/`cycloidData.py`, `./output/<subdir>/` in notebooks and `fitting.match_stresses`. Run everything with cwd = `src/`. `Cycloid Fitting Redux.ipynb` creates the output subfolders it writes to; `fitting.match_stresses(save_stress_field=True, path=...)` and the older `Cycloid Fitting.ipynb` do not, so the folder must exist. `src/output/` and `cache/` are gitignored.
 - Exception: `utils.import_interior` / `import_structure` resolve `interiors/` and `structures/` relative to `utils.py` itself.
 
 ## Architecture
