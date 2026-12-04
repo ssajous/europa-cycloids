@@ -1,6 +1,11 @@
-#Europa Cycloid Modeling
+# Europa Cycloid Modeling
 
-## Launch Instructions
+## Local Setup (uv)
+* Install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+* Run `uv sync` from the repository root
+* Run `cd src && uv run jupyter lab`
+
+## Docker Launch Instructions
 * Install Docker
 * Run `docker-compose build`
 * Run `docker-compose up -d`

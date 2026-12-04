@@ -219,7 +219,9 @@ def find_heading_error(curve: pd.DataFrame, stresses: pd.DataFrame, positive_onl
         how='left',
         on=['lat', 'lon']
     )
-    merged['deltaHeading'] = np.abs(merged['heading_x'] - merged['heading_y'])
+    # Headings are fracture orientations, so they repeat every 180 degrees (181 and 359 are 2 degrees apart)
+    heading_diff = np.abs(merged['heading_x'] - merged['heading_y']) % 180
+    merged['deltaHeading'] = np.minimum(heading_diff, 180 - heading_diff)
     merged['minDeltaHeading'] = merged.groupby('pointNumber')['deltaHeading'].transform('min')
     merged['maxStress'] = merged.groupby('pointNumber')['stress'].transform('max')
 
@@ -348,36 +350,20 @@ def calc_monotonic_errors(data, dataset):
     return data
 
 
+# Step (in normalized parameter units) used for the central-difference gradient in test_stress_parameters. The loss
+# surface is jagged at small scales because stress headings are sampled at discrete time steps, so the step needs to
+# be large enough to average over that.
+GRADIENT_STEP = 0.02
+
+
 # noinspection DuplicatedCode
-def test_stress_parameters(batch, dataset, params, param_diff, previous_error, interior):
+def calc_stress_parameter_errors(batch, dataset, params, interior):
     """
-    Objective function to be used with the Adam minimization algorithm. The loss value is based on how well the stress
-    field directions and magnitudes align with the shape of the cycloid represented in the dataset.
+    Calculates the per-point error for a set of normalized stress parameters. See test_stress_parameters for a
+    description of the parameters.
 
-    :type batch: DataFrame
-    :param batch: Random sampling of a subset of cycloid points that will be used to calculate loss for a single
-    iteration of optimization
-
-    :type dataset: DataFrame
-    :param dataset: The full dataset of cycloid points. It is used to find the cycloid cusps and include consistency
-    moving across cusps in stress magnitude as an input into the loss calculation.
-
-    :type params: Array
-    :param params: The list of normalized parameter values to be used in stress field calculations. If 3 parameters are
-    provided they are phase, obliquity, and longitude in that order.  If 2 are provided, longitude is omitted.
-
-    :type param_diff: Array
-    :param param_diff: A list with the same dimensions as params that indicates how much each parameter value has
-    changed since the last iteration. Used to calculate error gradient.
-
-    :type previous_error: Array
-    :param previous_error: list of partial derivatives of error / param_diff from the previous iteration. Used to
-    calculate gradient
-
-    :type interior: Interior
-    :param interior: SIMON interior structure used to calculate tidal stress values
-
-    :return: tuple with root mean squared error, error gradient, and list of error partial derivatives
+    :return: tuple with the loss value (root mean squared error, which does not depend on the number of points) and
+    the array of per-point errors
     """
     min_vals = np.array([0, 0.1, 0])
     max_vals = np.array([360, 1, 360])
@@ -421,16 +407,105 @@ def test_stress_parameters(batch, dataset, params, param_diff, previous_error, i
     result = error['deltaHeading'] * (1 + (1 - error['stressPctOfMax'])) * error['stressError'] * error['timeError']
     error_array = np.array(result)
 
-    root_mean_squared_error = np.sqrt(np.sum(np.power(result, 2))) / result.shape[0]
+    root_mean_squared_error = np.sqrt(np.mean(np.power(result, 2)))
 
-    # calculate jacobian & gradient
-    # diffs = np.insert(np.diff(result), 0, result.iloc[0], axis=0)
-    diffs = error_array - previous_error
-    jac = np.array([[error / param if param != 0 else 1 for param in param_diff] for error in diffs])
-    loss_vector = np.array([root_mean_squared_error / error for error in result])
-    gradient = loss_vector @ jac
+    return root_mean_squared_error, error_array
 
-    return root_mean_squared_error, gradient, error_array
+
+def test_stress_parameters(batch, dataset, params, param_diff, previous_error, interior):
+    """
+    Objective function to be used with the Adam minimization algorithm. The loss value is based on how well the stress
+    field directions and magnitudes align with the shape of the cycloid represented in the dataset.
+
+    The gradient is a central finite difference of the loss: each parameter is stepped up and down by GRADIENT_STEP
+    and the loss is re-evaluated on the same batch, so the difference reflects only the parameter change. This costs
+    two extra stress field evaluations per parameter.
+
+    :type batch: DataFrame
+    :param batch: Random sampling of a subset of cycloid points that will be used to calculate loss for a single
+    iteration of optimization
+
+    :type dataset: DataFrame
+    :param dataset: The full dataset of cycloid points. It is used to find the cycloid cusps and include consistency
+    moving across cusps in stress magnitude as an input into the loss calculation.
+
+    :type params: Array
+    :param params: The list of normalized parameter values to be used in stress field calculations. If 3 parameters are
+    provided they are phase, obliquity, and longitude in that order.  If 2 are provided, longitude is omitted.
+
+    :type param_diff: Array
+    :param param_diff: Unused. Kept so the signature matches what Adam.minimize passes to an objective function.
+
+    :type previous_error: Array
+    :param previous_error: Unused. Kept so the signature matches what Adam.minimize passes to an objective function.
+
+    :type interior: Interior
+    :param interior: SIMON interior structure used to calculate tidal stress values
+
+    :return: tuple with the loss, the loss gradient with respect to each parameter, and the array of per-point errors
+    """
+    params = np.array(params, dtype=float)
+    loss, error_array = calc_stress_parameter_errors(batch, dataset, params, interior)
+
+    gradient = np.zeros_like(params)
+    for index in range(len(params)):
+        step = np.zeros_like(params)
+        step[index] = GRADIENT_STEP
+
+        loss_up, _ = calc_stress_parameter_errors(batch, dataset, params + step, interior)
+        loss_down, _ = calc_stress_parameter_errors(batch, dataset, params - step, interior)
+        gradient[index] = (loss_up - loss_down) / (2 * GRADIENT_STEP)
+
+    # A side with no matched points gives a NaN loss; treat that parameter as having no usable slope this iteration
+    gradient = np.nan_to_num(gradient, nan=0.0, posinf=0.0, neginf=0.0)
+
+    return loss, gradient, error_array
+
+
+def calc_full_curve_loss(dataset, params, interior):
+    """
+    Loss for a set of normalized parameters measured on every point in the dataset rather than a random batch.
+
+    :param dataset: The full dataset of cycloid points
+    :param params: Normalized parameter values (phase, obliquity and optionally longitude)
+    :param interior: SIMON interior structure used to calculate tidal stress values
+    :return: root mean squared error across all points in the dataset
+    """
+    loss, _ = calc_stress_parameter_errors(dataset, dataset, np.array(params, dtype=float), interior)
+    return loss
+
+
+def rank_fits_on_full_curve(history, dataset, interior, candidates=25, min_separation=0.01):
+    """
+    Re-ranks optimizer iterations by their loss on the full dataset. The loss recorded during optimization comes from
+    a small random batch, so the lowest values partly reflect which points were drawn. The iterations with the lowest
+    batch losses are used as candidates and each one is re-scored on the full dataset.
+
+    :param history: Optimizer history, an array (or DataFrame) with loss in the first column followed by the
+    normalized parameters
+    :param dataset: The full dataset of cycloid points
+    :param interior: SIMON interior structure used to calculate tidal stress values
+    :param candidates: Number of candidate iterations to re-score
+    :param min_separation: Candidates closer than this (in normalized units, in every parameter) to one already
+    selected are skipped so the same fit is not scored repeatedly
+    :return: array with the same columns as history for the candidates, where loss is the full dataset loss, sorted
+    from lowest to highest loss
+    """
+    rows = np.array(history, dtype=float)
+    rows = rows[~np.isnan(rows[:, 0])]
+    rows = rows[np.argsort(rows[:, 0])]
+
+    selected = []
+    for row in rows:
+        if len(selected) >= candidates:
+            break
+        if all(np.max(np.abs(row[1:] - other[1:])) >= min_separation for other in selected):
+            selected.append(row)
+
+    scored = np.array([[calc_full_curve_loss(dataset, row[1:], interior), *row[1:]] for row in selected])
+    scored = scored[~np.isnan(scored[:, 0])]
+
+    return scored[np.argsort(scored[:, 0])]
 
 
 def get_arc_distance(lon_series, lat_series, radius, reverse=False):
@@ -528,7 +603,7 @@ def match_stresses(batch, params, interior, save_stress_field=False, path='./out
 
     result = error['deltaHeading'] * (1 + (1 - error['stressPctOfMax'])) * error['stressError'] * error['timeError']
 
-    root_mean_squared_error = np.sqrt(np.sum(np.power(result, 2))) / result.shape[0]
+    root_mean_squared_error = np.sqrt(np.mean(np.power(result, 2)))
 
     if save_stress_field:
         field.to_csv(path, index=False, compression='gzip')
@@ -539,8 +614,17 @@ def match_stresses(batch, params, interior, save_stress_field=False, path='./out
 # noinspection PyUnresolvedReferences
 class Adam:
 
-    def __init__(self, alpha=1e-3, beta1=0.9, beta2=0.999, epsilon=1e-8):
+    def __init__(self, alpha=1e-3, beta1=0.9, beta2=0.999, epsilon=1e-8, decay=0.0):
+        """
+        :param alpha: Initial step size
+        :param beta1: Decay rate for the first moment estimate
+        :param beta2: Decay rate for the second moment estimate
+        :param epsilon: Small value to avoid division by zero
+        :param decay: Step size decay rate. The step size at iteration t is alpha / sqrt(1 + decay * t), so 0 keeps
+        the step size constant. A decaying step size is needed for the parameters to settle when the loss is noisy.
+        """
         self.alpha = alpha
+        self.decay = decay
         self.beta1 = beta1
         self.beta2 = beta2
         self.epsilon = epsilon
@@ -580,7 +664,12 @@ class Adam:
                 threshold=0.01,
                 max_iterations=10000,
                 verbose=False,
-                info_frequency=150):
+                info_frequency=150,
+                patience=200,
+                loss_window=50,
+                min_improvement=0.01,
+                full_loss_function=None,
+                rescore_count=10):
         """
         Attempts to find a set of parameters that provides the minimum loss based on an objective function against a
         data set.
@@ -594,25 +683,38 @@ class Adam:
         :param constraints: array-like list of constraint dictionaries which can specify min/max values, and how
                boundary situations are handled.
         :param batch_size: Number of rows sampled from the dataset for each iteration
-        :param threshold: Target loss for minimization, looping will stop when loss reaches the threshold
+        :param threshold: Target loss for minimization, looping will stop when loss reaches the threshold. The loss
+               from a small batch rarely gets this low, so patience is normally what stops the loop.
         :param max_iterations: Stopping point for minimization attempts if threshold is not reached
         :param verbose: When True stats will be output for every 25 iterations, when false the output will be
                dictated by info_frequency
         :param info_frequency: When verbose is False info_frequency sets how frequently minimization output will be
                printed.
+        :param patience: Stops the loop when the average loss over the last loss_window iterations has not improved
+               by at least min_improvement (as a fraction) for this many iterations. None disables this check.
+        :param loss_window: Number of iterations averaged when checking for improvement
+        :param min_improvement: Fractional drop in the averaged loss that counts as an improvement
+        :param full_loss_function: Optional function(dataset, parameters, interior_structure) that returns the loss on
+               the whole dataset. When provided, the best case is chosen by re-scoring the rescore_count iterations
+               with the lowest batch losses (plus the final iteration) on the whole dataset. Without it the best case
+               is the lowest single-batch loss, which favours batches that happened to draw easy points.
+        :param rescore_count: Number of iterations re-scored when full_loss_function is provided
         :return: tuple which includes the history of loss values, the best-case lowest loss with parameters used,
                  the loss and params used for the last iteration, and a full history of losses and parameters used
         """
-        params = starting_params
+        params = np.array(starting_params, dtype=float)
         old_params = np.zeros_like(params)
         previous_error_vector = np.random.randn(batch_size)
 
-        best_case = dict(loss=100, parameters=params)
+        best_case = dict(loss=np.inf, parameters=params)
         losses = []
         history = []
 
         moment = [np.zeros_like(params)]
         raw_moment = [np.zeros_like(params)]
+
+        best_average_loss = np.inf
+        stale_iterations = 0
 
         loss = 100
         time = 1
@@ -632,7 +734,8 @@ class Adam:
             moment.append(self.beta1 * moment[time - 1] + (1. - self.beta1) * gradient)
             raw_moment.append(self.beta2 * raw_moment[time - 1] + (1. - self.beta2) * gradient ** 2)
 
-            learning_rate = self.alpha * (np.sqrt(1. - self.beta2 ** time) / (1. - self.beta1 ** time))
+            alpha = self.alpha / np.sqrt(1. + self.decay * time)
+            learning_rate = alpha * (np.sqrt(1. - self.beta2 ** time) / (1. - self.beta1 ** time))
 
             old_params = params
             params = params - learning_rate * moment[time] / (np.sqrt(raw_moment[time]) + self.epsilon)
@@ -652,7 +755,28 @@ class Adam:
 
             time += 1
 
-        return np.array(losses), best_case, dict(loss=loss, parameters=params), np.array(history)
+            if patience is not None and len(losses) >= loss_window:
+                average_loss = np.nanmean(losses[-loss_window:])
+                if average_loss < best_average_loss * (1. - min_improvement):
+                    best_average_loss = average_loss
+                    stale_iterations = 0
+                else:
+                    stale_iterations += 1
+
+                if stale_iterations >= patience:
+                    break
+
+        history = np.array(history)
+
+        if full_loss_function is not None:
+            candidates = history[np.argsort(history[:, 0])][:rescore_count]
+            candidates = np.vstack([candidates, history[-1]])
+            for candidate in candidates:
+                full_loss = full_loss_function(dataset, candidate[1:], interior)
+                if not np.isnan(full_loss) and (best_case.get('batchLoss') is None or full_loss < best_case['loss']):
+                    best_case = dict(loss=full_loss, parameters=candidate[1:], batchLoss=candidate[0])
+
+        return np.array(losses), best_case, dict(loss=loss, parameters=old_params), history
 
 
 # noinspection DuplicatedCode

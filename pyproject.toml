@@ -1,0 +1,28 @@
+[project]
+name = "europa-cycloids"
+version = "0.1.0"
+description = "Fitting tidal stress models to cycloidal fractures on Europa"
+readme = "README.md"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+    "joblib",
+    "matplotlib",
+    "numba",
+    "numpy>=1.24,<1.25",  # _MEWtools relies on np.lib.pad and on `array == []` returning False (both broke in later NumPy)
+    "pandas",
+    "pyyaml",
+    "scikit-learn",
+    "scipy",
+    "sidetable",
+    "sympy",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel",
+    "jupyterlab",
+]
+
+[tool.uv]
+# Research code: flat modules in src/ driven by notebooks, not an installable package.
+package = false
