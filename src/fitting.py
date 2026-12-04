@@ -4,6 +4,7 @@ import StressTools as tools
 import curves.fitCurves as fit
 import curves.bezier as bezier
 import utils
+import backend
 from scipy import stats
 import matplotlib.pyplot as plt
 from sklearn.cluster import KMeans
@@ -92,6 +93,21 @@ def fit_arc(arc: pd.DataFrame, max_error: float = 0.05, reverse: bool = False, s
 
 def create_cycloid_bezier(arcs: list, points_per_curve: int = 100, max_error: float = 0.05) -> pd.DataFrame:
     """
+    Creates an interpolated bezier curve representation of a cycloid with evenly-spaced points. Runs in the Rust
+    extension unless the Python backend is selected (see backend.py). The parameters and the result are those of
+    create_cycloid_bezier_py.
+    """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.create_cycloid_bezier(arcs, points_per_curve=points_per_curve, max_error=max_error)
+
+    return create_cycloid_bezier_py(arcs, points_per_curve=points_per_curve, max_error=max_error)
+
+
+def create_cycloid_bezier_py(arcs: list, points_per_curve: int = 100, max_error: float = 0.05) -> pd.DataFrame:
+    """
+    Python reference implementation of create_cycloid_bezier.
+
     Creates an interpolated bezier curve representation of a cycloid with evenly-spaced points.  Each arc is represented
     as its own independent bezier curve.
 
@@ -356,9 +372,26 @@ def calc_monotonic_errors(data, dataset):
 GRADIENT_STEP = 0.02
 
 
-# noinspection DuplicatedCode
 def calc_stress_parameter_errors(batch, dataset, params, interior):
     """
+    Calculates the per-point error for a set of normalized stress parameters. Runs in the Rust extension unless the
+    Python backend is selected (see backend.py). See test_stress_parameters for a description of the parameters.
+
+    :return: tuple with the loss value (root mean squared error, which does not depend on the number of points) and
+    the array of per-point errors
+    """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.calc_stress_parameter_errors(batch, dataset, params, interior)
+
+    return calc_stress_parameter_errors_py(batch, dataset, params, interior)
+
+
+# noinspection DuplicatedCode
+def calc_stress_parameter_errors_py(batch, dataset, params, interior):
+    """
+    Python reference implementation of calc_stress_parameter_errors.
+
     Calculates the per-point error for a set of normalized stress parameters. See test_stress_parameters for a
     description of the parameters.
 
@@ -379,7 +412,7 @@ def calc_stress_parameter_errors(batch, dataset, params, interior):
     test_data = batch.copy()
     test_data['lon'] = test_data['lon'] + longitude
 
-    field = tools.build_simon_stress_field(
+    field = tools.build_simon_stress_field_py(
         interior,
         test_data,
         phase_degrees=phase,
@@ -390,7 +423,7 @@ def calc_stress_parameter_errors(batch, dataset, params, interior):
         steps=360)
 
     cusps = dataset.loc[dataset['isCusp']]
-    cusp_field = tools.build_simon_stress_field(
+    cusp_field = tools.build_simon_stress_field_py(
         interior,
         cusps,
         phase_degrees=phase,
@@ -421,6 +454,8 @@ def test_stress_parameters(batch, dataset, params, param_diff, previous_error, i
     and the loss is re-evaluated on the same batch, so the difference reflects only the parameter change. This costs
     two extra stress field evaluations per parameter.
 
+    Runs in the Rust extension unless the Python backend is selected (see backend.py).
+
     :type batch: DataFrame
     :param batch: Random sampling of a subset of cycloid points that will be used to calculate loss for a single
     iteration of optimization
@@ -444,16 +479,27 @@ def test_stress_parameters(batch, dataset, params, param_diff, previous_error, i
 
     :return: tuple with the loss, the loss gradient with respect to each parameter, and the array of per-point errors
     """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.test_stress_parameters(batch, dataset, params, interior, GRADIENT_STEP)
+
+    return test_stress_parameters_py(batch, dataset, params, param_diff, previous_error, interior)
+
+
+def test_stress_parameters_py(batch, dataset, params, param_diff, previous_error, interior):
+    """
+    Python reference implementation of test_stress_parameters.
+    """
     params = np.array(params, dtype=float)
-    loss, error_array = calc_stress_parameter_errors(batch, dataset, params, interior)
+    loss, error_array = calc_stress_parameter_errors_py(batch, dataset, params, interior)
 
     gradient = np.zeros_like(params)
     for index in range(len(params)):
         step = np.zeros_like(params)
         step[index] = GRADIENT_STEP
 
-        loss_up, _ = calc_stress_parameter_errors(batch, dataset, params + step, interior)
-        loss_down, _ = calc_stress_parameter_errors(batch, dataset, params - step, interior)
+        loss_up, _ = calc_stress_parameter_errors_py(batch, dataset, params + step, interior)
+        loss_down, _ = calc_stress_parameter_errors_py(batch, dataset, params - step, interior)
         gradient[index] = (loss_up - loss_down) / (2 * GRADIENT_STEP)
 
     # A side with no matched points gives a NaN loss; treat that parameter as having no usable slope this iteration
@@ -490,6 +536,19 @@ def rank_fits_on_full_curve(history, dataset, interior, candidates=25, min_separ
     selected are skipped so the same fit is not scored repeatedly
     :return: array with the same columns as history for the candidates, where loss is the full dataset loss, sorted
     from lowest to highest loss
+    """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.rank_fits(history, dataset, interior, candidates=candidates,
+                                      min_separation=min_separation)
+
+    return rank_fits_on_full_curve_py(history, dataset, interior, candidates=candidates,
+                                      min_separation=min_separation)
+
+
+def rank_fits_on_full_curve_py(history, dataset, interior, candidates=25, min_separation=0.01):
+    """
+    Python reference implementation of rank_fits_on_full_curve.
     """
     rows = np.array(history, dtype=float)
     rows = rows[~np.isnan(rows[:, 0])]
@@ -564,8 +623,30 @@ def add_metrics(stress, interior):
     return stress
 
 
-# noinspection DuplicatedCode
 def match_stresses(batch, params, interior, save_stress_field=False, path='./output/stressfield.csv.gz'):
+    """
+    Matches every point of a curve against the stress field for a set of parameters and adds the fit metrics. Runs in
+    the Rust extension unless the Python backend is selected (see backend.py).
+
+    :param batch: DataFrame of cycloid points to match
+    :param params: phase and obliquity in degrees, optionally followed by a longitude offset in degrees
+    :param interior: SIMON interior structure used to calculate tidal stress values
+    :param save_stress_field: When True the full stress field is written to path as a gzipped CSV
+    :param path: Where to write the stress field
+    :return: tuple with the DataFrame of matched points and the root mean squared error
+    """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.match_stresses(batch, params, interior, save_stress_field=save_stress_field, path=path)
+
+    return match_stresses_py(batch, params, interior, save_stress_field=save_stress_field, path=path)
+
+
+# noinspection DuplicatedCode
+def match_stresses_py(batch, params, interior, save_stress_field=False, path='./output/stressfield.csv.gz'):
+    """
+    Python reference implementation of match_stresses.
+    """
     if len(params) == 3:
         phase, obliquity, longitude = params
     else:
@@ -575,7 +656,7 @@ def match_stresses(batch, params, interior, save_stress_field=False, path='./out
     test_data = batch.copy()
     test_data['lon'] = test_data['lon'] + longitude
 
-    field = tools.get_simon_stress_field(
+    field = tools._get_simon_stress_field_py(
         interior,
         test_data,
         phase_degrees=phase,
@@ -586,7 +667,7 @@ def match_stresses(batch, params, interior, save_stress_field=False, path='./out
         steps=360)
 
     cusps = test_data.loc[test_data['isCusp']]
-    cusp_field = tools.build_simon_stress_field(
+    cusp_field = tools.build_simon_stress_field_py(
         interior,
         cusps,
         phase_degrees=phase,
@@ -669,10 +750,17 @@ class Adam:
                 loss_window=50,
                 min_improvement=0.01,
                 full_loss_function=None,
-                rescore_count=10):
+                rescore_count=10,
+                seed=None,
+                batch_indices=None):
         """
         Attempts to find a set of parameters that provides the minimum loss based on an objective function against a
         data set.
+
+        The whole loop runs in the Rust extension when the Rust backend is selected (see backend.py),
+        objective_function is test_stress_parameters and full_loss_function is None or calc_full_curve_loss. Progress
+        lines are then printed when the fit has finished rather than while it runs. Any other objective or full loss
+        function runs the Python loop.
 
         :param objective_function: function that can accept a data sample and calculate a loss value, error gradient,
                and error vector.  The signature is function(data_sample, full_dataset, parameters, delta_parameters,
@@ -699,9 +787,84 @@ class Adam:
                with the lowest batch losses (plus the final iteration) on the whole dataset. Without it the best case
                is the lowest single-batch loss, which favours batches that happened to draw easy points.
         :param rescore_count: Number of iterations re-scored when full_loss_function is provided
+        :param seed: Optional seed for drawing batches, to make a fit repeatable. Without it batches follow numpy's
+               global random state. The two backends draw different batches for the same seed.
+        :param batch_indices: Optional array with one row of dataset row positions per iteration, used as the batches
+               instead of random draws (batch_size is then ignored). Meant for comparing runs step by step.
         :return: tuple which includes the history of loss values, the best-case lowest loss with parameters used,
                  the loss and params used for the last iteration, and a full history of losses and parameters used
         """
+        if self._runs_in_rust(objective_function, full_loss_function, threshold, max_iterations, loss_window,
+                              rescore_count):
+            import rust_backend
+            result = rust_backend.adam_minimize(
+                self, dataset, starting_params, interior, constraints, batch_size, threshold, max_iterations,
+                patience, loss_window, min_improvement, None if full_loss_function is None else rescore_count,
+                GRADIENT_STEP, seed=seed, batch_indices=batch_indices)
+            self._print_progress(result[3], max_iterations, verbose, info_frequency)
+
+            return result
+
+        return self._minimize_py(
+            objective_function, dataset, starting_params, interior, constraints=constraints, batch_size=batch_size,
+            threshold=threshold, max_iterations=max_iterations, verbose=verbose, info_frequency=info_frequency,
+            patience=patience, loss_window=loss_window, min_improvement=min_improvement,
+            full_loss_function=full_loss_function, rescore_count=rescore_count, seed=seed,
+            batch_indices=batch_indices)
+
+    @staticmethod
+    def _runs_in_rust(objective_function, full_loss_function, threshold, max_iterations, loss_window, rescore_count):
+        if not backend.use_rust():
+            return False
+        if objective_function is not test_stress_parameters:
+            return False
+        if full_loss_function is not None and full_loss_function is not calc_full_curve_loss:
+            return False
+
+        # Runs that never iterate, and the None and negative slice arguments Python allows, are left to the Python loop
+        if loss_window is None or rescore_count is None:
+            return False
+
+        return max_iterations >= 1 and threshold < 100 and loss_window >= 0 and rescore_count >= 0
+
+    @staticmethod
+    def _print_progress(history, max_iterations, verbose, info_frequency):
+        """
+        Prints the lines the Python loop prints while it runs, from the history of a finished fit.
+        """
+        losses = history[:, 0]
+        window_size = 25
+        for time in range(1, len(history) + 1):
+            if verbose or time % info_frequency == 0:
+                avg_loss = np.average(losses[max(time - window_size, 0):time])
+                print(f'Iteration {time}/{max_iterations} -- Loss Output: {losses[time - 1]} -- '
+                      f'Moving Avg Loss: {avg_loss}')
+                print(f'\tParameters used: {history[time - 1, 1:]}')
+
+    def _minimize_py(
+                self,
+                objective_function,
+                dataset,
+                starting_params,
+                interior,
+                constraints=[{}, {}, {}],
+                batch_size=32,
+                threshold=0.01,
+                max_iterations=10000,
+                verbose=False,
+                info_frequency=150,
+                patience=200,
+                loss_window=50,
+                min_improvement=0.01,
+                full_loss_function=None,
+                rescore_count=10,
+                seed=None,
+                batch_indices=None):
+        """
+        Python reference implementation of minimize.
+        """
+        sampler = None if seed is None else np.random.RandomState(seed)
+
         params = np.array(starting_params, dtype=float)
         old_params = np.zeros_like(params)
         previous_error_vector = np.random.randn(batch_size)
@@ -719,7 +882,10 @@ class Adam:
         loss = 100
         time = 1
         while loss > threshold and time < max_iterations + 1:
-            batch = dataset.sample(batch_size)
+            if batch_indices is not None:
+                batch = dataset.iloc[batch_indices[time - 1]]
+            else:
+                batch = dataset.sample(batch_size, random_state=sampler)
 
             delta_params = params - old_params
             loss, gradient, previous_error_vector = objective_function(batch, dataset, params, delta_params,

@@ -5,6 +5,7 @@ description = "Fitting tidal stress models to cycloidal fractures on Europa"
 readme = "README.md"
 requires-python = ">=3.10,<3.11"
 dependencies = [
+    "cycloid-core",  # Rust extension built from ./rust (needs a Rust toolchain)
     "joblib",
     "matplotlib",
     "numba",
@@ -21,7 +22,14 @@ dependencies = [
 dev = [
     "ipykernel",
     "jupyterlab",
+    "pytest>=9.2.0",
 ]
+
+[tool.uv.sources]
+cycloid-core = { path = "rust" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.uv]
 # Research code: flat modules in src/ driven by notebooks, not an installable package.

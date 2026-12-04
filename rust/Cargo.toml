@@ -1,0 +1,33 @@
+[package]
+name = "cycloid_core"
+version = "0.1.0"
+edition = "2021"
+# The oldest toolchain that builds the crate: PyO3 0.30 and rust-numpy 0.30 need it.
+rust-version = "1.85"
+description = "Numerical core for fitting tidal stress models to Europa's cycloids"
+publish = false
+
+[lib]
+name = "cycloid_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["python"]
+# The Python bindings. `cargo test --no-default-features` runs the pure Rust tests without needing libpython.
+python = ["dep:pyo3", "dep:numpy"]
+
+[dependencies]
+pyo3 = { version = "0.30", optional = true }
+numpy = { version = "0.30", optional = true }
+rayon = "1.12"
+# zlib-rs is pure Rust and compresses the stress field files about twice as fast as the default backend
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+ryu = "1.0.23"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Cargo strips release builds by default. On recent macOS the stripped library fails to load ("mis-aligned LINKEDIT
+# string pool"), so leave the symbols in.
+strip = "none"

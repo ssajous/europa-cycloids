@@ -6,3 +6,6 @@ src/cache/
 src/output/
 .git
 .claude/
+rust/target/
+.superpowers/
+**/.pytest_cache/
