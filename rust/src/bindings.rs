@@ -3,15 +3,20 @@
 //! Functions take and return NumPy arrays; `src/rust_backend.py` turns those into the DataFrames the notebooks use.
 //! Anything that can run for more than a few microseconds releases the GIL.
 
-use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::bezier;
+use crate::matching::{self, Evaluator, FitError, ModelParams};
 use crate::stress::{self, FieldParams, StressError};
 
 fn stress_error(error: StressError) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}
+
+fn fit_error(error: FitError) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
 
@@ -65,6 +70,42 @@ impl PyInterior {
                 lv_nsr,
             },
         }
+    }
+}
+
+/// Points along a cycloid: the columns of the curve DataFrame that the fit uses.
+#[pyclass(name = "Curve", module = "cycloid_core", frozen)]
+#[derive(Clone)]
+pub struct PyCurve {
+    pub inner: matching::Curve,
+}
+
+#[pymethods]
+impl PyCurve {
+    #[new]
+    fn new(
+        point_number: PyReadonlyArray1<'_, i64>,
+        lon: PyReadonlyArray1<'_, f64>,
+        lat: PyReadonlyArray1<'_, f64>,
+        heading: PyReadonlyArray1<'_, f64>,
+        arc_number: PyReadonlyArray1<'_, i64>,
+        is_cusp: PyReadonlyArray1<'_, bool>,
+    ) -> PyResult<Self> {
+        let inner = matching::Curve::new(
+            point_number.as_array().to_vec(),
+            lon.as_array().to_vec(),
+            lat.as_array().to_vec(),
+            heading.as_array().to_vec(),
+            arc_number.as_array().to_vec(),
+            is_cusp.as_array().to_vec(),
+        )
+        .map_err(fit_error)?;
+
+        Ok(PyCurve { inner })
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
     }
 }
 
@@ -181,12 +222,72 @@ fn create_cycloid_bezier<'py>(
     Ok(columns)
 }
 
+/// Loss and per-point errors of `batch` for normalized parameters (phase, obliquity and optionally longitude).
+/// Cusps are taken from `dataset`. Mirrors `fitting.calc_stress_parameter_errors`.
+#[pyfunction]
+#[pyo3(signature = (interior, batch, dataset, params, shift_cusps=false))]
+fn point_errors<'py>(
+    py: Python<'py>,
+    interior: &PyInterior,
+    batch: &PyCurve,
+    dataset: &PyCurve,
+    params: Vec<f64>,
+    shift_cusps: bool,
+) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+    let (interior, batch, dataset) = (&interior.inner, &batch.inner, &dataset.inner);
+    let evaluation = py
+        .detach(|| {
+            let model = ModelParams::from_normalized(&params)?;
+            Evaluator::new(interior).evaluate(batch, &dataset.cusps(), &model, shift_cusps)
+        })
+        .map_err(fit_error)?;
+
+    Ok((evaluation.loss, evaluation.errors.into_pyarray(py)))
+}
+
+/// Loss, central finite-difference gradient and per-point errors. Mirrors `fitting.test_stress_parameters`.
+#[pyfunction]
+fn loss_and_gradient<'py>(
+    py: Python<'py>,
+    interior: &PyInterior,
+    batch: &PyCurve,
+    dataset: &PyCurve,
+    params: Vec<f64>,
+    gradient_step: f64,
+) -> PyResult<(f64, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+    let (interior, batch, dataset) = (&interior.inner, &batch.inner, &dataset.inner);
+    let (loss, gradient, errors) = py
+        .detach(|| Evaluator::new(interior).loss_and_gradient(batch, &dataset.cusps(), &params, gradient_step))
+        .map_err(fit_error)?;
+
+    Ok((loss, gradient.into_pyarray(py), errors.into_pyarray(py)))
+}
+
+/// Loss on the whole curve for each row of normalized parameters.
+#[pyfunction]
+fn full_curve_losses<'py>(
+    py: Python<'py>,
+    interior: &PyInterior,
+    curve: &PyCurve,
+    params: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let rows: Vec<Vec<f64>> = params.as_array().rows().into_iter().map(|row| row.to_vec()).collect();
+    let (interior, curve) = (&interior.inner, &curve.inner);
+    let losses = py.detach(|| Evaluator::new(interior).full_curve_losses(curve, &rows)).map_err(fit_error)?;
+
+    Ok(losses.into_pyarray(py))
+}
+
 #[pymodule]
 fn cycloid_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyInterior>()?;
+    m.add_class::<PyCurve>()?;
     m.add_function(wrap_pyfunction!(build_profile, m)?)?;
     m.add_function(wrap_pyfunction!(get_stress, m)?)?;
     m.add_function(wrap_pyfunction!(stress_field, m)?)?;
     m.add_function(wrap_pyfunction!(create_cycloid_bezier, m)?)?;
+    m.add_function(wrap_pyfunction!(point_errors, m)?)?;
+    m.add_function(wrap_pyfunction!(loss_and_gradient, m)?)?;
+    m.add_function(wrap_pyfunction!(full_curve_losses, m)?)?;
     Ok(())
 }

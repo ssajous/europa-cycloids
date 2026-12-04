@@ -4,6 +4,7 @@
 //! feature (on by default), so the math can be tested with `cargo test --no-default-features`.
 
 pub mod bezier;
+pub mod matching;
 pub mod stress;
 
 #[cfg(feature = "python")]

@@ -77,3 +77,46 @@ def create_cycloid_bezier(arcs, points_per_curve=100, max_error=0.05) -> pd.Data
     curve['headingCategory'] = curve['headingCategory'].astype(np.int64)
 
     return curve
+
+
+def to_curve(frame: pd.DataFrame) -> 'cycloid_core.Curve':
+    """Converts a curve DataFrame (or any subset of its rows) into the Rust curve structure."""
+    return cycloid_core.Curve(
+        _column(frame, 'pointNumber', np.int64),
+        _column(frame, 'lon'),
+        _column(frame, 'lat'),
+        _column(frame, 'heading'),
+        _column(frame, 'arcNumber', np.int64),
+        _column(frame, 'isCusp', np.bool_))
+
+
+def _params(params) -> list:
+    return [float(value) for value in np.asarray(params, dtype=np.float64).ravel()]
+
+
+def calc_stress_parameter_errors(batch, dataset, params, interior):
+    """Rust version of `fitting.calc_stress_parameter_errors`."""
+    loss, errors = cycloid_core.point_errors(to_interior(interior), to_curve(batch), to_curve(dataset),
+                                             _params(params))
+
+    return np.float64(loss), errors
+
+
+def test_stress_parameters(batch, dataset, params, interior, gradient_step):
+    """Rust version of `fitting.test_stress_parameters`."""
+    loss, gradient, errors = cycloid_core.loss_and_gradient(to_interior(interior), to_curve(batch),
+                                                            to_curve(dataset), _params(params),
+                                                            float(gradient_step))
+
+    return np.float64(loss), gradient, errors
+
+
+# Not a test: keep pytest from collecting it if a test module imports this one with `from ... import *`
+test_stress_parameters.__test__ = False
+
+
+def calc_full_curve_losses(dataset, params_rows, interior) -> np.ndarray:
+    """The loss on the whole dataset for each row of normalized parameters."""
+    rows = np.ascontiguousarray(np.atleast_2d(np.asarray(params_rows, dtype=np.float64)))
+
+    return cycloid_core.full_curve_losses(to_interior(interior), to_curve(dataset), rows)

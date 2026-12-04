@@ -372,9 +372,26 @@ def calc_monotonic_errors(data, dataset):
 GRADIENT_STEP = 0.02
 
 
-# noinspection DuplicatedCode
 def calc_stress_parameter_errors(batch, dataset, params, interior):
     """
+    Calculates the per-point error for a set of normalized stress parameters. Runs in the Rust extension unless the
+    Python backend is selected (see backend.py). See test_stress_parameters for a description of the parameters.
+
+    :return: tuple with the loss value (root mean squared error, which does not depend on the number of points) and
+    the array of per-point errors
+    """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.calc_stress_parameter_errors(batch, dataset, params, interior)
+
+    return calc_stress_parameter_errors_py(batch, dataset, params, interior)
+
+
+# noinspection DuplicatedCode
+def calc_stress_parameter_errors_py(batch, dataset, params, interior):
+    """
+    Python reference implementation of calc_stress_parameter_errors.
+
     Calculates the per-point error for a set of normalized stress parameters. See test_stress_parameters for a
     description of the parameters.
 
@@ -395,7 +412,7 @@ def calc_stress_parameter_errors(batch, dataset, params, interior):
     test_data = batch.copy()
     test_data['lon'] = test_data['lon'] + longitude
 
-    field = tools.build_simon_stress_field(
+    field = tools.build_simon_stress_field_py(
         interior,
         test_data,
         phase_degrees=phase,
@@ -406,7 +423,7 @@ def calc_stress_parameter_errors(batch, dataset, params, interior):
         steps=360)
 
     cusps = dataset.loc[dataset['isCusp']]
-    cusp_field = tools.build_simon_stress_field(
+    cusp_field = tools.build_simon_stress_field_py(
         interior,
         cusps,
         phase_degrees=phase,
@@ -437,6 +454,8 @@ def test_stress_parameters(batch, dataset, params, param_diff, previous_error, i
     and the loss is re-evaluated on the same batch, so the difference reflects only the parameter change. This costs
     two extra stress field evaluations per parameter.
 
+    Runs in the Rust extension unless the Python backend is selected (see backend.py).
+
     :type batch: DataFrame
     :param batch: Random sampling of a subset of cycloid points that will be used to calculate loss for a single
     iteration of optimization
@@ -460,16 +479,27 @@ def test_stress_parameters(batch, dataset, params, param_diff, previous_error, i
 
     :return: tuple with the loss, the loss gradient with respect to each parameter, and the array of per-point errors
     """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.test_stress_parameters(batch, dataset, params, interior, GRADIENT_STEP)
+
+    return test_stress_parameters_py(batch, dataset, params, param_diff, previous_error, interior)
+
+
+def test_stress_parameters_py(batch, dataset, params, param_diff, previous_error, interior):
+    """
+    Python reference implementation of test_stress_parameters.
+    """
     params = np.array(params, dtype=float)
-    loss, error_array = calc_stress_parameter_errors(batch, dataset, params, interior)
+    loss, error_array = calc_stress_parameter_errors_py(batch, dataset, params, interior)
 
     gradient = np.zeros_like(params)
     for index in range(len(params)):
         step = np.zeros_like(params)
         step[index] = GRADIENT_STEP
 
-        loss_up, _ = calc_stress_parameter_errors(batch, dataset, params + step, interior)
-        loss_down, _ = calc_stress_parameter_errors(batch, dataset, params - step, interior)
+        loss_up, _ = calc_stress_parameter_errors_py(batch, dataset, params + step, interior)
+        loss_down, _ = calc_stress_parameter_errors_py(batch, dataset, params - step, interior)
         gradient[index] = (loss_up - loss_down) / (2 * GRADIENT_STEP)
 
     # A side with no matched points gives a NaN loss; treat that parameter as having no usable slope this iteration

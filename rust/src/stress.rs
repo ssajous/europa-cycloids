@@ -321,6 +321,41 @@ impl Harmonics {
             self.cos[2] * cos_nt + self.sin[2] * sin_nt,
         )
     }
+
+    /// Stress (kPa) and heading (radians) at one time step.
+    #[inline]
+    pub fn stress_at(&self, table: &TimeTable, step: usize) -> (f64, f64) {
+        let (thth, phph, thph) = self.components(table.cos_nt[step], table.sin_nt[step]);
+        principal(thth, phph, thph)
+    }
+}
+
+/// cos(nt) and sin(nt) for each time step of one orbit. Depends only on the number of steps, so one table serves
+/// every parameter set.
+#[derive(Clone, Debug)]
+pub struct TimeTable {
+    pub cos_nt: Vec<f64>,
+    pub sin_nt: Vec<f64>,
+}
+
+impl TimeTable {
+    pub fn new(steps: usize) -> Self {
+        let n = 2.0 * PI / PERIOD_SECONDS;
+        let mut cos_nt = Vec::with_capacity(steps);
+        let mut sin_nt = Vec::with_capacity(steps);
+        for step in 0..steps {
+            let t = (step as f64 / steps as f64) * PERIOD_SECONDS;
+            let (sin, cos) = (n * t).sin_cos();
+            cos_nt.push(cos);
+            sin_nt.push(sin);
+        }
+
+        TimeTable { cos_nt, sin_nt }
+    }
+
+    pub fn steps(&self) -> usize {
+        self.cos_nt.len()
+    }
 }
 
 /// Precomputed, location-independent state for evaluating diurnal stresses (NSR = 0) at many points.
@@ -329,9 +364,6 @@ pub struct FieldContext {
     terms: Vec<ModeTerm>,
     eccentricity: f64,
     obliquity_term: f64,
-    /// cos(nt) and sin(nt) for each time step
-    pub cos_nt: Vec<f64>,
-    pub sin_nt: Vec<f64>,
 }
 
 impl FieldContext {
@@ -366,27 +398,11 @@ impl FieldContext {
             terms.push(term(amplitude, lag, interior.hv[index], interior.lv[index]));
         }
 
-        let steps = params.steps;
-        let mut cos_nt = Vec::with_capacity(steps);
-        let mut sin_nt = Vec::with_capacity(steps);
-        for step in 0..steps {
-            let t = (step as f64 / steps as f64) * PERIOD_SECONDS;
-            let (sin, cos) = (n * t).sin_cos();
-            cos_nt.push(cos);
-            sin_nt.push(sin);
-        }
-
         Ok(FieldContext {
             terms,
             eccentricity: params.eccentricity,
             obliquity_term: 4.0 * params.obliquity_rad.cos() * params.obliquity_rad.sin(),
-            cos_nt,
-            sin_nt,
         })
-    }
-
-    pub fn steps(&self) -> usize {
-        self.cos_nt.len()
     }
 
     /// Harmonic coefficients at a location given in degrees latitude and degrees west longitude.
@@ -450,9 +466,8 @@ impl FieldContext {
 
     /// Stress (kPa) and heading (radians) at one location and time step.
     #[inline]
-    pub fn stress_at(&self, harmonics: &Harmonics, step: usize) -> (f64, f64) {
-        let (thth, phph, thph) = harmonics.components(self.cos_nt[step], self.sin_nt[step]);
-        principal(thth, phph, thph)
+    pub fn stress_at(&self, harmonics: &Harmonics, table: &TimeTable, step: usize) -> (f64, f64) {
+        harmonics.stress_at(table, step)
     }
 }
 
@@ -480,7 +495,7 @@ pub fn round_heading(value: f64, base: f64) -> f64 {
 /// Fills `stress` (kPa) and `heading` (degrees) for every time step at one location.
 fn point_series(
     interior: &Interior,
-    context: Option<&FieldContext>,
+    context: Option<(&FieldContext, &TimeTable)>,
     params: &FieldParams,
     lon_deg_west: f64,
     lat_deg: f64,
@@ -488,10 +503,10 @@ fn point_series(
     heading: &mut [f64],
 ) -> Result<(), StressError> {
     match context {
-        Some(context) => {
+        Some((context, table)) => {
             let harmonics = context.harmonics(lon_deg_west, lat_deg);
             for step in 0..params.steps {
-                let (value, direction) = context.stress_at(&harmonics, step);
+                let (value, direction) = harmonics.stress_at(table, step);
                 stress[step] = value;
                 heading[step] = direction.to_degrees();
             }
@@ -534,6 +549,7 @@ pub fn stress_field(
     let points = lon.len();
 
     // The fast path covers the diurnal stress only
+    let table = TimeTable::new(steps);
     let context = if params.nsr_rad == 0.0 {
         Some(FieldContext::new(interior, params)?)
     } else {
@@ -567,7 +583,8 @@ pub fn stress_field(
     )|
      -> Result<(), StressError> {
         let point = order[position];
-        point_series(interior, context.as_ref(), params, lon[point], lat[point], stress, heading)?;
+        let context = context.as_ref().map(|context| (context, &table));
+        point_series(interior, context, params, lon[point], lat[point], stress, heading)?;
 
         for step in 0..steps {
             category[step] = round_heading(heading[step], tolerance);
@@ -667,6 +684,7 @@ pub(crate) mod tests {
                 steps: 360,
             };
             let context = FieldContext::new(&interior, &params).unwrap();
+            let table = TimeTable::new(params.steps);
 
             for lat_index in 0..17 {
                 for lon_index in 0..24 {
@@ -675,7 +693,7 @@ pub(crate) mod tests {
                     let harmonics = context.harmonics(lon, lat);
 
                     for step in (0..360).step_by(7) {
-                        let (stress, heading) = context.stress_at(&harmonics, step);
+                        let (stress, heading) = context.stress_at(&harmonics, &table, step);
                         let (expected_stress, expected_heading) = get_stress(
                             &interior,
                             Some(0.01),
