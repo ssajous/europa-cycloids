@@ -81,9 +81,10 @@ Rust for maximum performance while the analysis is still driven from the noteboo
 ### Behaviours ported verbatim
 
 1. `overallMaxStress` is the maximum over all 360 steps, taken before the positive-stress filter.
-2. Points with no positive-stress step drop out of the mean. If none remain the loss is NaN and the gradient is 0
-   (in Rust; the final review found that the Python reference raises inside pandas in that case, which needs every
-   batch point to have zero or NaN stress).
+2. Points with no positive-stress step drop out of the mean, as do points whose observed heading is NaN or
+   infinite. If none remain the loss is NaN and the gradient is 0 (in Rust; the final review found that the Python
+   reference raises inside pandas in that case). A NaN or infinite parameter, or coordinate of a batch point or
+   cusp, raises `ValueError` on both backends.
 3. Per point: minimum `deltaHeading`, then maximum stress. Python keeps several rows on an exact tie; Rust keeps the
    earliest step. Exact ties have not been observed in the data.
 4. `calc_stress_parameter_errors` takes cusps from the unshifted dataset, while `match_stresses` shifts cusps by the

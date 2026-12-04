@@ -48,15 +48,16 @@ Measured on an Apple M2 Max with `uv run python benchmarks/bench_fitting.py`:
 
 | measurement                                             | python   | rust     |
 |---------------------------------------------------------|----------|----------|
-| objective call, 2 parameters                            | 400 ms   | 215 µs   |
-| full-curve loss, sidon (900 points)                     | 1.56 s   | 315 µs   |
-| 2000-iteration fit, alex, 2 parameters                  | 13.7 min | 325 ms   |
-| 2000-iteration fit, alex, 3 parameters                  | 18.8 min | 505 ms   |
+| objective call, 2 parameters                            | 400 ms   | 207 µs   |
+| full-curve loss, sidon (900 points)                     | 1.56 s   | 398 µs   |
+| 2000-iteration fit, alex, 2 parameters                  | 13.7 min | 307 ms   |
+| 2000-iteration fit, alex, 3 parameters                  | 18.8 min | 525 ms   |
 | rank 25 fits on the full curve, alex                    | 13.5 s   | 2 ms     |
-| match_stresses + stress field file, sidon (9000 points) | 44.8 s   | 549 ms   |
-| notebook `process_cycloid`, alex, 2000 iterations       | 14.0 min | 607 ms   |
+| match_stresses + stress field file, sidon (9000 points) | 44.8 s   | 548 ms   |
+| notebook `process_cycloid`, alex, 2000 iterations       | 14.0 min | 779 ms   |
 
-The Python fit times are scaled up from 25 iterations.
+The Python fit times are scaled up from 25 iterations. The Rust column varies from run to run, most of all the
+`process_cycloid` row (0.75 to 0.87 s over eight runs).
 
 ## Tests
 
