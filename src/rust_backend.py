@@ -117,13 +117,6 @@ def test_stress_parameters(batch, dataset, params, interior, gradient_step):
 test_stress_parameters.__test__ = False
 
 
-def calc_full_curve_losses(dataset, params_rows, interior) -> np.ndarray:
-    """The loss on the whole dataset for each row of normalized parameters."""
-    rows = np.ascontiguousarray(np.atleast_2d(np.asarray(params_rows, dtype=np.float64)))
-
-    return cycloid_core.full_curve_losses(to_interior(interior), to_curve(dataset), rows)
-
-
 def match_stresses(batch, params, interior, save_stress_field=False, path='./output/stressfield.csv.gz'):
     """
     Rust version of `fitting.match_stresses`. `params` are in degrees: phase, obliquity and optionally longitude.

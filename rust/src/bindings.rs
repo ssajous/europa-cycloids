@@ -1,13 +1,16 @@
 //! PyO3 bindings: the `cycloid_core` Python module.
 //!
 //! Functions take and return NumPy arrays; `src/rust_backend.py` turns those into the DataFrames the notebooks use.
-//! Anything that can run for more than a few microseconds releases the GIL.
+//! Anything that can run for more than a few microseconds releases the GIL. The two calls that can run for seconds, a
+//! fit and writing a stress field file, look for a pending interrupt as they go (see [`Interrupt`]).
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyKeyboardInterrupt, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -26,6 +29,42 @@ fn fit_error(error: FitError) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
 
+/// Lets Ctrl-C, or Interrupt in Jupyter, stop a computation that runs without the GIL.
+///
+/// Python only records a signal when it arrives; the exception is raised when the interpreter is next asked to look.
+/// [`Interrupt::pending`] asks, at most once every [`Interrupt::INTERVAL`], and keeps the exception a signal handler
+/// raised (normally `KeyboardInterrupt`) so that the call can end with it. It has to be called from the thread that
+/// made the call into this module: Python handles signals on its main thread only, and asking from another thread
+/// does nothing.
+struct Interrupt {
+    state: Mutex<(Instant, Option<PyErr>)>,
+}
+
+impl Interrupt {
+    const INTERVAL: Duration = Duration::from_millis(50);
+
+    fn new() -> Self {
+        Interrupt { state: Mutex::new((Instant::now(), None)) }
+    }
+
+    /// True once an interrupt has arrived.
+    fn pending(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.1.is_none() && state.0.elapsed() >= Self::INTERVAL {
+            state.0 = Instant::now();
+            state.1 = Python::attach(|py| py.check_signals()).err();
+        }
+
+        state.1.is_some()
+    }
+
+    /// The exception to end the call with.
+    fn into_error(self) -> PyErr {
+        let (_, error) = self.state.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        error.unwrap_or_else(|| PyKeyboardInterrupt::new_err(()))
+    }
+}
+
 /// An error from matching a curve and, optionally, saving its stress field.
 enum MatchError {
     Fit(FitError),
@@ -38,9 +77,12 @@ impl From<FitError> for MatchError {
     }
 }
 
-impl From<MatchError> for PyErr {
-    fn from(error: MatchError) -> Self {
-        match error {
+impl MatchError {
+    fn into_py(self, interrupt: Interrupt) -> PyErr {
+        match self {
+            MatchError::Fit(FitError::Interrupted) | MatchError::File(FieldFileError::Interrupted) => {
+                interrupt.into_error()
+            }
             MatchError::Fit(error) => fit_error(error),
             MatchError::File(FieldFileError::Stress(error)) => stress_error(error),
             // Becomes the matching OSError subclass, such as FileNotFoundError
@@ -297,21 +339,6 @@ fn loss_and_gradient<'py>(
     Ok((loss, gradient.into_pyarray(py), errors.into_pyarray(py)))
 }
 
-/// Loss on the whole curve for each row of normalized parameters.
-#[pyfunction]
-fn full_curve_losses<'py>(
-    py: Python<'py>,
-    interior: &PyInterior,
-    curve: &PyCurve,
-    params: PyReadonlyArray2<'py, f64>,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let rows: Vec<Vec<f64>> = params.as_array().rows().into_iter().map(|row| row.to_vec()).collect();
-    let (interior, curve) = (&interior.inner, &curve.inner);
-    let losses = py.detach(|| Evaluator::new(interior).full_curve_losses(curve, &rows)).map_err(fit_error)?;
-
-    Ok(losses.into_pyarray(py))
-}
-
 /// The matched points of a curve with their fit metrics, for `fitting.match_stresses`.
 struct MatchedCurve {
     loss: f64,
@@ -338,6 +365,7 @@ fn match_curve(
     curve: &matching::Curve,
     params_degrees: &[f64],
     field_path: Option<&Path>,
+    interrupted: &dyn Fn() -> bool,
 ) -> Result<MatchedCurve, MatchError> {
     let model = ModelParams::from_degrees(params_degrees)?;
     let evaluation = Evaluator::new(interior).evaluate(curve, &curve.cusps(), &model, true)?;
@@ -355,8 +383,16 @@ fn match_curve(
 
     if let Some(path) = field_path {
         let shifted: Vec<f64> = curve.lon.iter().map(|lon| lon + model.longitude_deg).collect();
-        fieldfile::write_stress_field(path, interior, &shifted, &curve.lat, &model.field_params(), 1.0)
-            .map_err(MatchError::File)?;
+        fieldfile::write_stress_field_unless(
+            path,
+            interior,
+            &shifted,
+            &curve.lat,
+            &model.field_params(),
+            1.0,
+            interrupted,
+        )
+        .map_err(MatchError::File)?;
     }
 
     Ok(MatchedCurve {
@@ -382,7 +418,8 @@ fn match_curve(
 
 /// Matches every point of a curve against the stress field for parameters in degrees (phase, obliquity and
 /// optionally a longitude offset). Returns the columns of `fitting.match_stresses` and the loss. With `field_path`
-/// the full stress field of the curve is also written there as a gzip-compressed CSV.
+/// the full stress field of the curve is also written there as a gzip-compressed CSV; the file appears under that
+/// name only once it is complete.
 #[pyfunction]
 #[pyo3(signature = (interior, curve, params_degrees, field_path=None))]
 fn match_stresses<'py>(
@@ -393,7 +430,13 @@ fn match_stresses<'py>(
     field_path: Option<PathBuf>,
 ) -> PyResult<(Bound<'py, PyDict>, f64)> {
     let (interior, curve) = (&interior.inner, &curve.inner);
-    let matched = py.detach(|| match_curve(interior, curve, &params_degrees, field_path.as_deref()))?;
+    let interrupt = Interrupt::new();
+    let matched = match py
+        .detach(|| match_curve(interior, curve, &params_degrees, field_path.as_deref(), &|| interrupt.pending()))
+    {
+        Ok(matched) => matched,
+        Err(error) => return Err(error.into_py(interrupt)),
+    };
 
     let columns = PyDict::new(py);
     columns.set_item("pointNumber", matched.point_number.into_pyarray(py))?;
@@ -438,7 +481,8 @@ fn rows_to_array<'py>(py: Python<'py>, rows: Vec<Vec<f64>>, width: usize) -> Bou
 ///
 /// Each constraint is `(min_value, max_value, wrap, unstick)`. `rescore_count` of `None` picks the best case by
 /// batch loss; a number re-scores that many lowest batch losses (plus the last iteration) on the whole curve.
-/// Batches are drawn from `seed` unless `batch_indices` gives the curve rows of each iteration.
+/// Batches are drawn from `seed` unless `batch_indices` gives the curve rows of each iteration. An interrupt ends
+/// the fit with `KeyboardInterrupt`.
 ///
 /// Returns a dict with `losses`, `history` (loss then parameters per iteration), `best_loss`, `best_parameters`,
 /// `best_batch_loss` (None unless the best case was re-scored), `final_loss` and `final_parameters`.
@@ -494,20 +538,24 @@ fn adam_minimize<'py>(
     };
 
     let (interior, curve) = (&interior.inner, &curve.inner);
-    let fit = py
-        .detach(|| {
-            optimizer::minimize(
-                interior,
-                curve,
-                &starting_params,
-                &constraints,
-                &adam,
-                &options,
-                seed,
-                batch_rows.as_deref(),
-            )
-        })
-        .map_err(fit_error)?;
+    let interrupt = Interrupt::new();
+    let fit = match py.detach(|| {
+        optimizer::minimize_unless(
+            interior,
+            curve,
+            &starting_params,
+            &constraints,
+            &adam,
+            &options,
+            seed,
+            batch_rows.as_deref(),
+            &|| interrupt.pending(),
+        )
+    }) {
+        Ok(fit) => fit,
+        Err(FitError::Interrupted) => return Err(interrupt.into_error()),
+        Err(error) => return Err(fit_error(error)),
+    };
 
     let trajectory = &fit.trajectory;
     let history: Vec<Vec<f64>> = (0..trajectory.iterations())
@@ -564,7 +612,6 @@ fn cycloid_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(create_cycloid_bezier, m)?)?;
     m.add_function(wrap_pyfunction!(point_errors, m)?)?;
     m.add_function(wrap_pyfunction!(loss_and_gradient, m)?)?;
-    m.add_function(wrap_pyfunction!(full_curve_losses, m)?)?;
     m.add_function(wrap_pyfunction!(match_stresses, m)?)?;
     m.add_function(wrap_pyfunction!(adam_minimize, m)?)?;
     m.add_function(wrap_pyfunction!(rank_fits, m)?)?;

@@ -233,6 +233,23 @@ pub fn minimize(
     seed: u64,
     batch_rows: Option<&[Vec<usize>]>,
 ) -> Result<Fit, FitError> {
+    minimize_unless(interior, curve, start, constraints, adam, options, seed, batch_rows, &|| false)
+}
+
+/// [`minimize`] that can be stopped: `interrupted` is asked before every iteration, and a fit it answers `true` to
+/// ends with [`FitError::Interrupted`].
+#[allow(clippy::too_many_arguments)]
+pub fn minimize_unless(
+    interior: &Interior,
+    curve: &Curve,
+    start: &[f64],
+    constraints: &[Constraint],
+    adam: &Adam,
+    options: &FitOptions,
+    seed: u64,
+    batch_rows: Option<&[Vec<usize>]>,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<Fit, FitError> {
     ModelParams::from_normalized(start)?;
 
     match batch_rows {
@@ -259,6 +276,10 @@ pub fn minimize(
     let mut rng = Rng::new(seed);
 
     let trajectory = descend(adam, start, constraints, &options.rules, &mut rng, |iteration, params, rng| {
+        if interrupted() {
+            return Err(FitError::Interrupted);
+        }
+
         let rows: &[usize] = match batch_rows {
             Some(batches) => batches.get(iteration).ok_or_else(|| {
                 FitError::BatchIndices(format!(
@@ -628,5 +649,33 @@ mod tests {
         for row in &ranked {
             assert_eq!(row[0], evaluator.loss(&curve, &curve.cusps(), &row[1..]).unwrap());
         }
+    }
+    #[test]
+    fn minimize_stops_when_it_is_interrupted() {
+        use std::cell::Cell;
+
+        let interior = interior1();
+        let curve = arc_curve();
+        let asked = Cell::new(0);
+        let interrupted = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 4
+        };
+
+        let result = minimize_unless(
+            &interior,
+            &curve,
+            &[0.4, 0.6],
+            &NO_LIMITS,
+            &Adam::default(),
+            &options(8, 1000, None),
+            1,
+            None,
+            &interrupted,
+        );
+
+        assert_eq!(result.unwrap_err(), FitError::Interrupted);
+        // Asked once per iteration, and stopped at the first yes
+        assert_eq!(asked.get(), 5);
     }
 }

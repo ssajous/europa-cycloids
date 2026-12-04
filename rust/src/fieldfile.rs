@@ -4,11 +4,16 @@
 //! A field has 360 rows per location, so the file for a 9000-point curve has 3.2 million rows. The locations are
 //! formatted and compressed in blocks on the rayon thread pool; each block is its own gzip member, and a file of
 //! concatenated members is a valid gzip file that reads back as one stream.
+//!
+//! A file that stops at the end of a member is still a valid gzip file, so one that was cut short would read back as
+//! a smaller field without any error. The file is therefore written under a temporary name and only takes its real
+//! name once it is complete.
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -25,6 +30,8 @@ const LOCATIONS_PER_BLOCK: usize = 32;
 pub enum FieldFileError {
     Stress(StressError),
     Io(io::Error),
+    /// The caller asked for the write to stop
+    Interrupted,
 }
 
 impl fmt::Display for FieldFileError {
@@ -32,6 +39,7 @@ impl fmt::Display for FieldFileError {
         match self {
             FieldFileError::Stress(error) => error.fmt(f),
             FieldFileError::Io(error) => error.fmt(f),
+            FieldFileError::Interrupted => f.write_str("interrupted"),
         }
     }
 }
@@ -151,6 +159,43 @@ fn gzip_member(text: &[u8]) -> io::Result<Vec<u8>> {
     encoder.finish()
 }
 
+/// A name next to `path` that no other write in this process is using: renaming a file within a folder replaces
+/// `path` in one step.
+fn temporary_path(path: &Path) -> io::Result<PathBuf> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a file name", path.display())))?;
+    let mut temporary = std::ffi::OsString::from(".");
+    temporary.push(name);
+    temporary.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+
+    Ok(path.with_file_name(temporary))
+}
+
+/// Creates or replaces the file at `path` with what `write` produces. The data goes to a temporary file in the same
+/// folder that is renamed to `path` once `write` has succeeded, so `path` never holds part of a file: if `write`
+/// fails, whatever was at `path` before is still there.
+fn replace_file<E: From<io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), E>,
+) -> Result<(), E> {
+    let temporary = temporary_path(path)?;
+    let mut file = BufWriter::new(File::create(&temporary)?);
+
+    let written = write(&mut file)
+        .and_then(|()| file.into_inner().map(drop).map_err(|error| E::from(error.into_error())))
+        .and_then(|()| fs::rename(&temporary, path).map_err(E::from));
+
+    if written.is_err() {
+        // Nothing useful can be done if this fails too; the error that matters is the one from the write
+        let _ = fs::remove_file(&temporary);
+    }
+
+    written
+}
+
 /// Writes the stress field of the given locations over one orbit to `path` as a gzip-compressed CSV.
 ///
 /// The rows are those of [`crate::stress::stress_field`] (sorted by latitude, longitude and time step) with two more
@@ -163,31 +208,49 @@ pub fn write_stress_field(
     params: &FieldParams,
     tolerance: f64,
 ) -> Result<(), FieldFileError> {
+    write_stress_field_unless(path, interior, lon, lat, params, tolerance, &|| false)
+}
+
+/// [`write_stress_field`] that can be stopped: `interrupted` is asked before each wave of blocks, and a write it
+/// answers `true` to ends with [`FieldFileError::Interrupted`], leaving `path` as it was.
+pub fn write_stress_field_unless(
+    path: &Path,
+    interior: &Interior,
+    lon: &[f64],
+    lat: &[f64],
+    params: &FieldParams,
+    tolerance: f64,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<(), FieldFileError> {
     assert_eq!(lon.len(), lat.len(), "lon and lat must have the same length");
 
     let series = FieldSeries::new(interior, params)?;
     let order = field_order(lon, lat);
 
-    let mut file = BufWriter::new(File::create(path)?);
-    file.write_all(&gzip_member(HEADER.as_bytes())?)?;
+    replace_file(path, |file| {
+        file.write_all(&gzip_member(HEADER.as_bytes())?)?;
 
-    // Blocks are compressed a wave at a time so that only a wave of finished blocks is held in memory
-    let wave = LOCATIONS_PER_BLOCK * rayon::current_num_threads().max(1) * 2;
-    for locations in order.chunks(wave) {
-        let members: Vec<Vec<u8>> = locations
-            .par_chunks(LOCATIONS_PER_BLOCK)
-            .map(|points| -> Result<Vec<u8>, FieldFileError> {
-                Ok(gzip_member(&block_text(&series, lon, lat, points, tolerance)?)?)
-            })
-            .collect::<Result<_, _>>()?;
+        // Blocks are compressed a wave at a time so that only a wave of finished blocks is held in memory
+        let wave = LOCATIONS_PER_BLOCK * rayon::current_num_threads().max(1) * 2;
+        for locations in order.chunks(wave) {
+            if interrupted() {
+                return Err(FieldFileError::Interrupted);
+            }
 
-        for member in members {
-            file.write_all(&member)?;
+            let members: Vec<Vec<u8>> = locations
+                .par_chunks(LOCATIONS_PER_BLOCK)
+                .map(|points| -> Result<Vec<u8>, FieldFileError> {
+                    Ok(gzip_member(&block_text(&series, lon, lat, points, tolerance)?)?)
+                })
+                .collect::<Result<_, _>>()?;
+
+            for member in members {
+                file.write_all(&member)?;
+            }
         }
-    }
 
-    file.flush()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -207,6 +270,23 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("cycloid_core_fieldfile_{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         folder.join(name)
+    }
+
+    /// An empty folder of its own for a test that looks at what a write leaves behind.
+    fn scratch_folder(name: &str) -> PathBuf {
+        let folder = scratch_file(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn files_in(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     fn read_lines(path: &Path) -> Vec<String> {
@@ -314,5 +394,86 @@ mod tests {
 
         assert!(matches!(error, FieldFileError::Stress(_)));
         assert!(!path.exists());
+    }
+    #[test]
+    fn a_write_that_fails_leaves_the_existing_file_alone() {
+        let folder = scratch_folder("failed_write");
+        let path = folder.join("field.csv.gz");
+        std::fs::write(&path, b"earlier contents").unwrap();
+
+        let result: Result<(), io::Error> = replace_file(&path, |file| {
+            file.write_all(&[b'x'; 100_000])?;
+            Err(io::Error::other("disk full"))
+        });
+
+        assert_eq!(result.unwrap_err().to_string(), "disk full");
+        assert_eq!(std::fs::read(&path).unwrap(), b"earlier contents");
+        assert_eq!(files_in(&folder), ["field.csv.gz"]);
+    }
+
+    #[test]
+    fn a_write_that_fails_does_not_create_the_file() {
+        let folder = scratch_folder("failed_first_write");
+
+        let result: Result<(), io::Error> = replace_file(&folder.join("field.csv.gz"), |file| {
+            file.write_all(b"half a file")?;
+            Err(io::Error::other("disk full"))
+        });
+
+        assert!(result.is_err());
+        assert!(files_in(&folder).is_empty());
+    }
+
+    #[test]
+    fn only_the_finished_file_is_left_in_the_folder() {
+        let folder = scratch_folder("finished_write");
+        let path = folder.join("field.csv.gz");
+
+        write_stress_field(&path, &interior1(), &[203.0, 204.0], &[-60.0, -59.0], &params(), 1.0).unwrap();
+
+        assert_eq!(files_in(&folder), ["field.csv.gz"]);
+        assert_eq!(read_lines(&path).len(), 2 * 360 + 1);
+    }
+
+    #[test]
+    fn a_file_name_without_a_folder_is_written_to_the_working_directory() {
+        assert_eq!(temporary_path(Path::new("field.csv.gz")).unwrap().parent(), Some(Path::new("")));
+        assert_eq!(
+            temporary_path(Path::new("output/run/field.csv.gz")).unwrap().parent(),
+            Some(Path::new("output/run"))
+        );
+        assert_ne!(
+            temporary_path(Path::new("field.csv.gz")).unwrap(),
+            temporary_path(Path::new("field.csv.gz")).unwrap()
+        );
+        assert!(temporary_path(Path::new("output/..")).is_err());
+    }
+
+    #[test]
+    fn an_interrupted_write_leaves_the_folder_as_it_was() {
+        let folder = scratch_folder("interrupted_write");
+        let path = folder.join("field.csv.gz");
+        std::fs::write(&path, b"earlier contents").unwrap();
+        let lon: Vec<f64> = (0..100).map(|point| 200.0 + point as f64 * 0.3).collect();
+        let lat = vec![-60.0; 100];
+
+        let error =
+            write_stress_field_unless(&path, &interior1(), &lon, &lat, &params(), 1.0, &|| true).unwrap_err();
+
+        assert!(matches!(error, FieldFileError::Interrupted));
+        assert_eq!(std::fs::read(&path).unwrap(), b"earlier contents");
+        assert_eq!(files_in(&folder), ["field.csv.gz"]);
+    }
+
+    #[test]
+    fn a_location_whose_stress_is_not_a_number_leaves_no_file() {
+        let folder = scratch_folder("not_a_number");
+        let path = folder.join("field.csv.gz");
+
+        let error =
+            write_stress_field(&path, &interior1(), &[203.0, f64::NAN], &[-60.0, -59.0], &params(), 1.0).unwrap_err();
+
+        assert!(matches!(error, FieldFileError::Stress(StressError::NotANumber { .. })));
+        assert!(files_in(&folder).is_empty());
     }
 }
