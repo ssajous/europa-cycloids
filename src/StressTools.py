@@ -6,6 +6,7 @@ import multiprocessing
 from sympy.printing.theanocode import theano_function
 import StressEquations as simon
 import utils
+import backend
 from joblib import Parallel, delayed, Memory
 
 TIME_STEPS = 360
@@ -253,6 +254,33 @@ def build_simon_stress_field(
                             steps=360):
     """
     Generates a dataset for tidal stress values at each lat/lon location input over the duration of a satellite's full
+    orbit. Runs in the Rust extension unless the Python backend is selected (see backend.py); the parameters and the
+    result are those of build_simon_stress_field_py. is_async is ignored by the Rust backend, which decides for itself
+    when to use multiple threads.
+    """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.build_simon_stress_field(interior, point_frame, phase_degrees, eccentricity,
+                                                     obliquity_radians, nsr_radians, tolerance=tolerance, steps=steps)
+
+    return build_simon_stress_field_py(interior, point_frame, phase_degrees, eccentricity, obliquity_radians,
+                                       nsr_radians, is_async=is_async, tolerance=tolerance, steps=steps)
+
+
+def build_simon_stress_field_py(
+                            interior,
+                            point_frame,
+                            phase_degrees,
+                            eccentricity,
+                            obliquity_radians,
+                            nsr_radians,
+                            is_async=True,
+                            tolerance=1,
+                            steps=360):
+    """
+    Python reference implementation of build_simon_stress_field.
+
+    Generates a dataset for tidal stress values at each lat/lon location input over the duration of a satellite's full
     orbit.
 
     :rtype: DataFrame
@@ -301,6 +329,19 @@ def build_simon_stress_field(
     return df
 
 
-get_simon_stress_field = mem.cache(build_simon_stress_field)
+_get_simon_stress_field_py = mem.cache(build_simon_stress_field_py)
+
+
+def get_simon_stress_field(*args, **kwargs):
+    """
+    build_simon_stress_field with results cached on disk for the Python backend. The Rust backend computes a field
+    faster than the cache can hash its inputs, so it skips the cache.
+    """
+    if backend.use_rust():
+        return build_simon_stress_field(*args, **kwargs)
+
+    return _get_simon_stress_field_py(*args, **kwargs)
+
+
 get_stress_field = mem.cache(build_stress_field)
 get_mew_stress_field = mem.cache(build_mew_stress_field)
