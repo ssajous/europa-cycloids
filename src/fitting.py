@@ -4,6 +4,7 @@ import StressTools as tools
 import curves.fitCurves as fit
 import curves.bezier as bezier
 import utils
+import backend
 from scipy import stats
 import matplotlib.pyplot as plt
 from sklearn.cluster import KMeans
@@ -92,6 +93,21 @@ def fit_arc(arc: pd.DataFrame, max_error: float = 0.05, reverse: bool = False, s
 
 def create_cycloid_bezier(arcs: list, points_per_curve: int = 100, max_error: float = 0.05) -> pd.DataFrame:
     """
+    Creates an interpolated bezier curve representation of a cycloid with evenly-spaced points. Runs in the Rust
+    extension unless the Python backend is selected (see backend.py). The parameters and the result are those of
+    create_cycloid_bezier_py.
+    """
+    if backend.use_rust():
+        import rust_backend
+        return rust_backend.create_cycloid_bezier(arcs, points_per_curve=points_per_curve, max_error=max_error)
+
+    return create_cycloid_bezier_py(arcs, points_per_curve=points_per_curve, max_error=max_error)
+
+
+def create_cycloid_bezier_py(arcs: list, points_per_curve: int = 100, max_error: float = 0.05) -> pd.DataFrame:
+    """
+    Python reference implementation of create_cycloid_bezier.
+
     Creates an interpolated bezier curve representation of a cycloid with evenly-spaced points.  Each arc is represented
     as its own independent bezier curve.
 

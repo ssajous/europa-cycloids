@@ -66,3 +66,14 @@ def build_simon_stress_field(interior, point_frame, phase_degrees, eccentricity,
         field['headingCategory'] = field['headingCategory'].astype(np.int64)
 
     return field
+
+
+def create_cycloid_bezier(arcs, points_per_curve=100, max_error=0.05) -> pd.DataFrame:
+    """Rust version of `fitting.create_cycloid_bezier`."""
+    arc_points = [np.ascontiguousarray(np.array(arc), dtype=np.float64) for arc in arcs]
+    columns = cycloid_core.create_cycloid_bezier(arc_points, int(points_per_curve), float(max_error))
+
+    curve = pd.DataFrame(columns)
+    curve['headingCategory'] = curve['headingCategory'].astype(np.int64)
+
+    return curve

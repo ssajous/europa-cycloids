@@ -3,11 +3,12 @@
 //! Functions take and return NumPy arrays; `src/rust_backend.py` turns those into the DataFrames the notebooks use.
 //! Anything that can run for more than a few microseconds releases the GIL.
 
-use numpy::{IntoPyArray, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::bezier;
 use crate::stress::{self, FieldParams, StressError};
 
 fn stress_error(error: StressError) -> PyErr {
@@ -141,11 +142,51 @@ fn stress_field<'py>(
     Ok(columns)
 }
 
+/// Fits each arc (an n×2 array of lon/lat points) with Bézier curves and resamples the result. Returns the columns of
+/// `fitting.create_cycloid_bezier`.
+#[pyfunction]
+#[pyo3(signature = (arcs, points_per_curve, max_error, tolerance=1.0))]
+fn create_cycloid_bezier<'py>(
+    py: Python<'py>,
+    arcs: Vec<PyReadonlyArray2<'py, f64>>,
+    points_per_curve: usize,
+    max_error: f64,
+    tolerance: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    if points_per_curve == 0 {
+        return Err(PyValueError::new_err("points_per_curve must be at least 1"));
+    }
+
+    let mut arc_points: Vec<Vec<bezier::Point>> = Vec::with_capacity(arcs.len());
+    for arc in &arcs {
+        let arc = arc.as_array();
+        if arc.ncols() != 2 {
+            return Err(PyValueError::new_err("each arc must be an array with two columns (lon, lat)"));
+        }
+        arc_points.push(arc.rows().into_iter().map(|row| [row[0], row[1]]).collect());
+    }
+
+    let curve = py
+        .detach(|| bezier::create_cycloid_bezier(&arc_points, points_per_curve, max_error, tolerance))
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+    let columns = PyDict::new(py);
+    columns.set_item("pointNumber", curve.point_number.into_pyarray(py))?;
+    columns.set_item("lon", curve.lon.into_pyarray(py))?;
+    columns.set_item("lat", curve.lat.into_pyarray(py))?;
+    columns.set_item("heading", curve.heading.into_pyarray(py))?;
+    columns.set_item("headingCategory", curve.heading_category.into_pyarray(py))?;
+    columns.set_item("isCusp", curve.is_cusp.into_pyarray(py))?;
+    columns.set_item("arcNumber", curve.arc_number.into_pyarray(py))?;
+    Ok(columns)
+}
+
 #[pymodule]
 fn cycloid_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyInterior>()?;
     m.add_function(wrap_pyfunction!(build_profile, m)?)?;
     m.add_function(wrap_pyfunction!(get_stress, m)?)?;
     m.add_function(wrap_pyfunction!(stress_field, m)?)?;
+    m.add_function(wrap_pyfunction!(create_cycloid_bezier, m)?)?;
     Ok(())
 }
